@@ -27,6 +27,7 @@
 | 编辑区语法高亮 | 编辑输入区域支持实时语法高亮，支持 25+ 种语言，带哈希缓存优化 | P1 |
 | 横向滚动条 | 编辑区禁用自动换行，支持横向滚动查看长行代码 | P1 |
 | 编辑区行号 | 编辑区左侧固定行号面板，通过 ScrollArea 偏移同步垂直位置，不随水平滚动 | P1 |
+| 查找 / 替换 | 编辑模式下在左侧或右侧文本中查找 / 替换（Ctrl+F），复用通用查找组件 | P1 |
 | Split 差异概览条 | 通过右侧 SidePanel 显示差异块位置和当前滚动视口 | P1 |
 | Split 差异导航 | 通过上下箭头按钮及概览条点击跳转差异块，并高亮当前差异块 | P1 |
 | Unified 差异概览条 | 通过右侧 SidePanel 显示 Unified 差异块位置和当前滚动视口 | P1 |
@@ -39,6 +40,8 @@
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  📝 文本对比工具           [ 交换 ] [ 清空 ] [ 从文件加载 ]          │
+│  🔍 [查找内容] [↑] [↓] 2/6 ☐区分大小写  替换为 [..] [替换] [全部替换] │
+│  范围：左侧 / 右侧                                                   │
 ├─────────────────────────────────────────────────────────────────────┤
 │                                                                     │
 │  原始文本 (左侧)                    对比文本 (右侧)                  │
@@ -254,11 +257,22 @@ fn build_split_lines(changes: &[Change]) -> Vec<SplitLine> {
 ```
 src/plugins/diff_viewer/
 ├── mod.rs          # 插件入口
-├── ui.rs           # UI 渲染逻辑（含编辑区语法高亮缓存）
+├── ui.rs           # UI 渲染逻辑（含编辑区语法高亮缓存、查找栏）
 ├── differ.rs       # 差异计算核心逻辑
-├── highlight.rs    # 语法高亮器（基于 syntect）
-└── models.rs       # 数据结构定义
+├── models.rs       # 数据结构定义
+└── （语法高亮复用 src/utils/highlight.rs，查找复用 src/utils/find.rs）
 ```
+
+#### 1.3.4 查找 / 替换
+
+- 只在**编辑模式**可用：Split / Unified 是只读差异渲染，没有 `TextEdit` 可定位，
+  进入这两种视图时自动收起查找栏。
+- `Ctrl+F` 由 `find::handle_find_shortcut()` 统一判定；左右编辑器各有固定 Id，
+  `find::apply_pending_selection()` 把选区写入当前范围对应的编辑器。
+- 查找栏内「范围」选择左侧 / 右侧，替换只作用于当前范围；切换范围会清除当前命中并重算。
+- 命中高亮使用 `TextEditOutput.galley` / `galley_pos` 自绘，随后
+  `find::scroll_to_current()` 滚动到命中位置；文本变化 / 交换 / 清空 / 从文件加载都会使旧命中失效。
+- 左右编辑器的语法高亮缓存键仍按文本哈希计算，与查找互不影响。
 
 ### 1.4 实现步骤
 
@@ -289,6 +303,7 @@ src/plugins/diff_viewer/
 | 1.4.23 | 当前差异高亮优化 | 暗色主题降低蓝色高亮不透明度，浅色主题统一左右面板的当前差异背景 | ✅ |
 | 1.4.24 | Split 布局细节优化 | 概览条使用完整轨道映射滚动位置，收紧内容裁剪区域避免覆盖滚动条 | ✅ |
 | 1.4.25 | Unified 差异导航与概览 | Unified 视图支持上下箭头、当前差异高亮、概览条点击跳转和滚动视口显示 | ✅ |
+| 1.4.26 | 查找 / 替换 | 编辑模式左右文本查找替换，复用 `utils::find`，差异视图自动收起查找栏 | ✅ |
 
 ### 1.5 依赖库
 
@@ -742,6 +757,7 @@ CREATE INDEX idx_api_history_executed_at ON api_history(executed_at);
 - [ ] 部分修改正确识别修改行
 - [ ] 空文本处理正确
 - [ ] 大文件（>10000行）性能可接受
+- [x] 编辑模式左右文本查找 / 替换（含切换范围、进入差异视图自动收起、Ctrl+F 归属判定）—— 4 项单测覆盖
 - [ ] Split 视图左右对齐正确
 - [ ] Split 视图同步滚动正常
 - [ ] Unified 视图显示正确
@@ -803,3 +819,29 @@ CREATE INDEX idx_api_history_executed_at ON api_history(executed_at);
 
 - `src/plugins/api_tester/ui.rs`：请求 Tab 状态管理、名称编辑、保存更新调用及请求列表交互。
 - `src/plugins/api_tester/store.rs`：新增已保存请求更新方法及对应单元测试。
+
+### 6.4 Diff 文本对比工具查找 / 替换（2026-12-10）
+
+需求：与常用文件编辑器一致的查找 / 替换体验，范围限定为编辑模式下左右两段可编辑文本。
+
+实现：
+
+1. 复用 `src/utils/find.rs`：`FindState` 保存查询/替换、大小写、命中缓存与当前命中；
+   `show_find_bar()` 渲染查找栏，`leading` 回调插入「范围：左侧 / 右侧」选择器。
+2. `Ctrl+F` 由 `find::handle_find_shortcut()` 统一判定（上一帧左/右编辑器焦点、查找栏已打开、
+   或焦点不在输入框时接管）；左右编辑器分别使用固定 Id `diff_edit_left_editor` /
+   `diff_edit_right_editor`，选区只写入当前范围对应的编辑器。
+3. 命中高亮使用 `TextEditOutput.galley` 与 `galley_pos` 自绘；`find::scroll_to_current()`
+   负责滚动到命中位置。查找栏显示在标题与双栏编辑区之间，并同步压缩编辑区高度。
+4. 文本被手动编辑、交换内容、清空、从文件加载或替换后都会使旧命中失效；
+   进入 Split / Unified（含点击「开始对比」）时自动收起查找栏。
+5. 左右编辑区原有语法高亮缓存按文本哈希失效，与查找高亮互不干扰。
+
+测试（新增 4 项）：`search_replaces_on_selected_side`（左/右范围分别查找并替换，断言文本结果）、
+`split_or_unified_view_closes_search`（进入差异视图自动收起）、
+`ctrl_f_opens_search_when_editor_focused`（上一帧编辑器焦点丢失后仍能打开查找栏）、
+`ctrl_f_switching_side_rebuilds_matches`（切换侧别后命中缓存必须按新文本重算）；
+原有 13 项 Diff 测试保持通过（共 17 项）。全量验证：`cargo test` 338 通过 / 1 忽略（跳过 3 项 PBKDF2 性能用例，
+debug 构建下约 8s，与本次无关）、`cargo build` 无新增告警、`cargo build --release` 成功。
+
+人工验证项：查找栏在两个编辑区上方的布局、长文本命中滚动位置。

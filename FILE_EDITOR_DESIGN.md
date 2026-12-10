@@ -338,6 +338,9 @@ src/plugins/file_editor/
 └── document.rs   # 文件读写：编码探测、换行符探测、原子保存、外部修改检测
 ```
 
+查找 / 替换不再由本插件单独实现，统一使用 `src/utils/find.rs`
+（查找状态、查找栏、命中高亮、`Ctrl+F` 归属判定与 `TextEdit` 选区集成）。
+
 ---
 
 ## 六、实现步骤
@@ -428,12 +431,12 @@ src/plugins/file_editor/
 15. **查找 / 替换**：查找栏由工具条「🔍 查找」或 **Ctrl+F** 打开；
     跳转键（类似 IDEA）：查找框内 **↑ / ↓ = 上一个 / 下一个**，**回车 = 下一个（与 ↓ 一致）**，
     Shift+回车 = 上一个；工具条上的跳转按钮为纯图标 `↑` / `↓`（悬停显示说明与对应按键）。
-    跳转键在**渲染查找框之前**消费（`FIND_QUERY_ID_SALT` 记录的固定 Id 判断焦点）：
+    跳转键在**渲染查找框之前**消费（`FindBarConfig.id_salt` 生成的固定 Id 判断焦点）：
     单行输入框自己会吃掉回车并主动失焦，等控件处理完再判断就会导致"跳转一次后按键失效"；
     由于按键在控件之前被消费，跳转后焦点始终留在查找框，可以连续按 ↑/↓/回车逐处浏览。
     编辑器里的 ↑/↓ 不受影响（仍用于移动光标），因为查找框没有焦点时不做处理。
     查找按字符比较、可区分大小写（ASCII 走 `eq_ignore_ascii_case` 快路径，其余按 `to_lowercase` 折叠）。
-    命中列表由 `find_all()` 一次扫描得出并由 `FindState::ensure_matches()` 缓存，
+    命中列表由 `find::find_all()` 一次扫描得出并由 `FindState::ensure_matches()` 缓存，
     仅在**文本 / 查找内容 / 大小写规则**变化时重算（编辑、替换、重载、切换标签都会置失效）；
     扫描过程中**递推**字符下标（`char_index`），不对每个命中回头做 `chars().count()`——
     否则复杂度会退化成 O(命中数 × 文本长度)，2 MB 文本 + 单字符查询可达秒级卡顿；
@@ -441,26 +444,32 @@ src/plugins/file_editor/
     导航只在列表中移动下标并环绕（末尾下一个回到第一个、开头上一个回到最后一个），
     因此查找栏可以同时显示 **「当前序号 / 匹配总数」**（如 `3/17`，未定位时显示 `0/总数`），
     命中数超过高亮上限时提示「仅高亮前 1000 处」。
-    命中位置同时换算为**字符下标**（egui 选区按字符计数）与字节下标，前者写入 `TextEditState` 的选区，
-    后者用于文本替换；egui 只在"本帧交互改变选区"时自动滚动，因此外部设置的查找选区需要用
-    `galley.pos_from_ccursor()` 自行滚动到可见区域。
+    命中位置同时换算为**字符下标**（egui 选区按字符计数）与字节下标，前者由
+    `find::apply_pending_selection()` 写入 `TextEditState` 的选区，后者用于文本替换；
+    egui 只在"本帧交互改变选区"时自动滚动，因此外部设置的查找选区由
+    `find::scroll_to_current()` 用 `galley.pos_from_ccursor()` 自行滚动到可见区域。
     编辑器使用显式 `Id`（`ui.make_persistent_id(Id::new(...))` + `TextEdit::id()`），
     状态读写的 Id 必须与控件实际使用的完全一致，否则选区会写到别的内存槽（`id_salt(&str)` 与
     `make_persistent_id(&str)` 得到的 Id 并不相同）。
     **Ctrl+F 冲突处理**：该组合键同时是 app 级"聚焦插件搜索框"的快捷键，约定为——
     编辑器（上一帧）有焦点、查找栏已打开、或焦点不在任何输入框时由本插件接管
-    （`should_capture_find_shortcut()`：消费按键 + 打开查找栏 + 请求聚焦查找框）；
+    （`find::handle_find_shortcut()`：消费按键 + 打开查找栏 + 请求聚焦查找框）；
     焦点在**其它文本输入框**（全局搜索框、别的插件的输入框）时不消费，仍归全局搜索。
+    app 在本帧通常会先把焦点交给全局搜索框，因此“无输入焦点”多数情况下会被判定为“其它输入框有焦点”，
+    稳定可复现的接管路径仍是前两条。
     判定必须使用**上一帧**的编辑器焦点状态：app 的 `handle_shortcuts` 在本插件之前执行，
     而 egui 的 `Memory::request_focus` 当帧立即生效——按 Ctrl+F 的那一帧焦点已被搜索框抢走，
     用当帧状态判断会永远判否（表现为"Ctrl+F 打不开查找栏，只有已打开时才聚焦查找框"）。
     本插件在 app 之后渲染，请求聚焦查找框的调用更晚，因此最终焦点落在查找框。
     只读预览（>2 MB）不允许替换；替换当前匹配后会继续查找下一处，并在提示中同时给出替换结果与下一处位置；
     文本被手动编辑、切换标签、重新打开文件、重载都会清空旧命中。
-16. **命中高亮**：插件自绘**所有匹配**：非当前项用淡色铺底（`find_other_fill()`，每帧最多
-    `MAX_HIGHLIGHTED_MATCHES = 1000` 个，避开当前项以免两层底色叠加），
-    当前项用浓色 + 1px 描边画在最上层（`find_highlight_fill()` / `find_highlight_stroke()`），
-    二者颜色明显区分（如 `3/17` 中被定位的那一处）。矩形由 `galley.pos_from_ccursor()` 求得。
+16. **命中高亮**：插件自绘**所有匹配**：非当前项用淡色铺底（`find::other_fill()`，每帧最多
+    `find::MAX_HIGHLIGHTED_MATCHES = 1000` 个，避开当前项以免两层底色叠加），
+    当前项用浓色 + 1px 描边画在最上层（`find::highlight_fill()` / `find::highlight_stroke()`），
+    二者颜色明显区分（如 `3/17` 中被定位的那一处）。矩形由 `find::paint_matches()` 统一绘制，
+    坐标取 `galley.pos_from_ccursor()` + `TextEdit::show` 返回的 `response.rect.min`——
+    egui 0.31.1 在该返回值中已把 rect 收缩为扣除内边距的内框（`builder.rs:429-436`），
+    不能再叠加 `margin`，否则高亮会整体偏移 (4,2)。
     原因：egui 只在 `TextEdit` **获得焦点**时才绘制自身选区（`text_edit/builder.rs:723-730`），
     而查找时焦点在查找框内，只写 `TextEditState` 用户看不到高亮——
     选区仍会写入（编辑器一旦获得焦点即可直接编辑命中内容），可见性由自绘保证。
@@ -517,6 +526,7 @@ src/plugins/file_editor/
 | `src/plugins/file_editor/store.rs` | SQLite CRUD（目录、条目、插件设置） |
 | `src/plugins/file_editor/document.rs` | 文件读取、编码/换行符探测、原子保存、外部修改检测 |
 | `src/plugins/file_editor/ui.rs` | 布局、标签栏、编辑器、弹窗、快捷键 |
+| `src/utils/find.rs` | 通用文本查找 / 替换（查找栏、命中缓存、高亮、Ctrl+F 判定） |
 | `src/plugins/mod.rs` | 注册新插件（第 8 个） |
 | `src/storage/database.rs` | 新增三张表与 `user_version` 3 迁移 |
 | `src/plugins/settings/models.rs` | 默认 `tool_hotkeys` 补第 8 位 |
@@ -546,7 +556,8 @@ src/plugins/file_editor/
 - [x] 按最近打开排序：勾选后按 `last_opened_at` 降序、未打开过的按路径排在最后 —— 单元测试覆盖排序规则
 - [x] 查找替换：工具条「🔍 查找」展开查找栏，支持上/下查找（环绕）、区分大小写、替换当前与全部替换，
       命中位置以字符下标设置编辑器选区并自动滚动到可见区域 —— 逻辑单测覆盖（含中文的字符/字节下标换算），
-      界面交互待人工验证（不做 Ctrl+F 绑定：该组合键由 app 级快捷键用于聚焦全局插件搜索）
+      界面交互待人工验证（Ctrl+F 自 §12.10 起在编辑器有焦点/查找栏已打开时由本插件接管，
+      §12.14 统一为 `find::handle_find_shortcut()`；焦点在其它输入框时仍归全局搜索）
 - [x] 超过 2 MB 的文件给出"过大只读"提示而非卡死 —— 单测覆盖
 - [x] 数据库不可写时给出明确提示而不是隐晦的 `readonly database` 报错 —— 初始化探测 + 界面警告，单测覆盖
 - [x] `cargo test`、`cargo build`、`cargo build --release` 通过；新增 40 项测试
@@ -828,7 +839,8 @@ cargo clippy --all-targets # file_editor 相关 0 条告警
 
 1. **查找栏**：工具条「🔍 查找」切换展开/收起，栏内含查找输入框、上/下一个、区分大小写、
    替换输入框、替换、全部替换与结果提示；输入框内回车即查找/替换。
-   **不绑定 Ctrl+F**：该组合键由 app 级快捷键用于聚焦全局插件搜索框（`app.rs:592-593`），保持既有行为。
+   **不绑定 Ctrl+F**：该组合键由 app 级快捷键用于聚焦全局插件搜索框（`app.rs:592-593`），保持既有行为
+   （后续 §12.10 已改为按焦点条件接管）。
 2. **查找逻辑**：按字符比较（ASCII 走 `eq_ignore_ascii_case`，其余按 `to_lowercase` 折叠），
    向下查找到末尾后环绕、向上查找到开头后环绕；命中位置同时给出**字符下标**（供 egui 选区）与字节下标（供替换）。
 3. **选区与滚动**：把字符区间写入编辑器 `TextEditState`（编辑器使用固定 `id_salt` 以便定位状态）；
@@ -1138,3 +1150,46 @@ file_editor 相关 0 条告警、`cargo build` 无新增告警。
 
 验证：`cargo test` 298 通过 / 1 忽略（file_editor 59 项）、`cargo clippy --all-targets`
 file_editor 相关 0 条告警、`cargo build` 无新增告警。
+
+### 12.14 查找能力抽取为通用组件（2026-12-10）
+
+需求：JSON 编辑器、文本对比、临时笔记需要与常用文件编辑器一致的查找 / 替换体验，
+把查找能力提取成通用 lib，避免各插件重复实现扫描、计数、高亮与 `Ctrl+F` 冲突处理；
+SSH 终端评估后同样复用通用扫描能力（只读搜索，见 `SSH_CLIENT_DESIGN.md` §3.8）。
+
+实现：
+
+1. 新增 `src/utils/find.rs`：
+   - 纯文本层：`MatchRange`、`find_all()`、`replace_all()`、`matches_query()`、`line_number()`；
+   - 状态层：`FindState`（命中缓存、当前命中/锚点、替换结果、待应用选区、消息）；
+   - UI 层：`FindBarConfig` + `show_find_bar()`（计数、上/下一个、区分大小写、替换区、关闭，
+     `leading` 回调插入插件的范围选择器）；
+   - 集成层：`handle_find_shortcut()`、`apply_pending_selection()`、`paint_matches()`、
+     `scroll_to_current()`。
+2. 本插件改为使用通用组件：删除本地 `FindState`、`find_all()`、`replace_all()`、
+   高亮颜色/矩形计算与 `should_capture_find_shortcut()`；`ui.rs` 精简约 500 行。
+   行为保持不变：工具条「🔍 查找」、`Ctrl+F` 归属判定、↑/↓/回车跳转、计数、全部高亮、
+   只读标签拒绝替换、替换后继续下一处。
+   > §12.8–§12.10 中提到的 `find_highlight_fill()` / `find_other_fill()` / `MAX_HIGHLIGHTED_MATCHES`
+   > 等本地名称，现统一为 `src/utils/find.rs` 中的 `find::highlight_fill()` /
+   > `find::other_fill()` / `find::MAX_HIGHLIGHTED_MATCHES`；历史记录保留当时的实现描述。
+3. 查找输入框 Id 改由 `FindBarConfig.id_salt` 派生，不再使用文件内的 `FIND_QUERY_ID_SALT`；
+   命中高亮原点使用 `TextEdit::show` 返回的 `response.rect.min`（已是内框），
+   与 `galley_pos` 一致；不要再用外框叠加 margin。
+4. 新增公共 API 均带 `///` 文档注释；库代码不使用 `unwrap()` / `expect()`，不使用可能丢数据的 `as`。
+
+测试：通用组件新增 10 项单测（大小写/不重叠、字符下标递推、替换、行号、命中缓存与导航环绕、
+替换结果、`Ctrl+F` 归属判定）；本插件原有 59 项测试全部通过（查找相关 10 项仍覆盖
+Ctrl+F、焦点保持、计数、高亮、替换、只读拒绝等）。各接入插件补充 6 项 JSON、4 项文本对比、
+4 项临时笔记、8 项 SSH 终端搜索测试，并新增找不到焦点时仍能响应 Ctrl+F 的归属判定用例。
+
+验证：
+
+```text
+cargo test                 # 338 通过 / 1 忽略（跳过 3 项 PBKDF2 性能用例：
+                           # 本机 debug 构建下约 8s，超过用例阈值，与本次改动无关）
+cargo build                # 无新增告警
+cargo build --release      # 构建成功
+```
+
+遗留：通用组件暂不提供正则 / 全词匹配；SSH 终端搜索只做行内匹配（查询框为单行输入，不会产生跨行查询）。

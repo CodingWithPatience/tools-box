@@ -25,6 +25,7 @@
 | 终端单词级编辑 | Ctrl+左右箭头按单词移动光标，Ctrl+Backspace 删除前一个单词 | P2 | ✅ |
 | 终端编辑键 | Home/End 跳转行首行尾（序列跟随远端 DECCKM），Ctrl+Home/Ctrl+End 跳首尾，Insert/Delete/PageUp/PageDown 与 xterm 对齐 | P2 | ✅ |
 | 终端日志 | 会话日志记录到本地文件 | P2 | ⬜ |
+| 终端输出搜索 | Ctrl+F 在滚动历史 + 当前屏幕中查找，高亮命中并自动滚动到命中行 | P2 | ✅ |
 | 多标签会话 | 同时连接多台服务器，标签切换（支持 Ctrl+Tab / Ctrl+Shift+Tab） | P2 | ✅ |
 
 ---
@@ -61,8 +62,11 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│  🖥 开发服务器 (root@192.168.1.100:22)   🟢 已连接    [ 🔌 断开 ]   │
+│  🖥 开发服务器 (root@192.168.1.100:22)   🟢 已连接    [ 🔌 断开 ] [ 🔍 查找 ] │
 │  [ 🖥 终端 ] [ 📁 SFTP ]                                          │
+├─────────────────────────────────────────────────────────────────────┤
+│  🔍 [查找内容] [↑] [↓] 2/8 ☐区分大小写                    [✕]      │
+│  （浮层覆盖在终端左上角，不改变终端行列 / 不触发 PTY 重排）          │
 ├─────────────────────────────────────────────────────────────────────┤
 │                                                                     │
 │  Welcome to Ubuntu 22.04 LTS (GNU/Linux 5.15.0)                    │
@@ -238,6 +242,7 @@ egui 键盘事件处理策略：
 | PageUp / PageDown | 发送 `\x1b[5~` / `\x1b[6~`，翻页由远端程序处理（本地历史仍用滚轮 / 滚动条） |
 | Ctrl+滚轮 | 调整终端字体大小（不发送到 SSH） |
 | Ctrl+Tab / Ctrl+Shift+Tab | 切换到下一个 / 上一个会话标签（循环，不发送到 SSH） |
+| Ctrl+F | 打开终端输出搜索（不发送到 SSH）；查找栏打开时键盘输入不再转发，Esc 关闭 |
 
 说明：Ctrl+Backspace 与 Ctrl+左右箭头的单词级操作依赖远端 shell 处于默认的 emacs 编辑模式（bash/readline、zsh、fish 默认绑定）；vi 编辑模式下不生效。方向键仅识别 Ctrl，Shift/Alt 组合不会改变发送的序列（与改动前一致）。
 
@@ -292,6 +297,35 @@ Ctrl+Insert、Shift+Insert、Shift+Delete 不进入编辑键映射：Windows 下
 - 控制请求使用独立通道，取消和断开操作不会被普通 SFTP 操作队列阻塞。
 - 下载先写入目标目录内的临时文件，完成并校验后再替换目标文件；上传和下载均校验源文件大小变化，降低半成品覆盖和静默截断风险。
 - SFTP TCP 连接及读写设置超时，传输进度按最小时间间隔上报，避免高频刷新 UI。
+
+### 3.8 终端输出搜索
+
+需求：在终端输出中查找文本（只读，不提供替换），搜索范围是**当前终端缓存的内容**
+（滚动历史 + 当前屏幕），命中后高亮并自动滚动到可见位置。
+
+实现：
+
+- `TerminalEmulator::search_snapshot()` 生成 `TerminalSearchSnapshot`：
+  临时把滚动偏移从最大值逐屏移到 0，读取全部历史行与屏幕行，读取完成后恢复原偏移；
+  每行同时记录「字符 → 单元格列」映射（宽字符占两列，后半单元格不参与映射，空单元格按空格），
+  因此通用查找结果（`MatchRange`）可以还原为终端行列坐标 `TerminalSearchHit { row, start_col, end_col }`。
+- 查找栏复用 `src/utils/find.rs` 的 `FindState` / `show_find_bar()`（不显示替换区），
+  以 `egui::Area` 浮层显示在终端左上角，**不占用终端布局高度**——否则打开搜索会改变终端行数
+  并触发远端 PTY 重排，打断正在输出的命令。
+  `Ctrl+F` 在 `process_terminal_input` 之前消费：终端视图当前为终端子页时打开查找栏；
+  `Esc` 在查找栏打开时关闭。查找栏打开期间键盘事件不再转发给远端（否则会被终端吞掉），
+  滚轮仍可滚动历史，高亮随当前滚动窗口重新映射。终端视图下终端本身持续持有键盘焦点，
+  因此 `Ctrl+F` 优先打开终端搜索；要使用 app 级全局插件搜索，请先在管理视图/侧栏操作。
+- 命中导航：`FindState::step()` 在当前快照上移动并环绕；`scrollback_to_reveal()` 计算所需滚动偏移
+  （当前窗口看不到命中时，把命中放到屏幕中部附近），然后 `TerminalEmulator::set_scrollback()`。
+- 绘制：把「绝对行号」按当前滚动偏移折算为屏幕行，使用与光标/选区相同的
+  `TerminalTextLayout::column_span()` 求起止 x，普通命中用淡色、当前命中用浓色 + 描边；
+  每帧最多处理 `find::MAX_HIGHLIGHTED_MATCHES` 处。
+- 快照失效与限流：新终端输出、窗口尺寸变化、标签切换、SFTP 子页切换、断开连接都会使快照失效；
+  打开搜索 / 切换标签 / 尺寸变化会**立即**重建，只有持续输出按 **200ms** 限流（命中导航遇到脏快照
+  也会先强制重建），避免每帧全量扫描又不会按旧快照滚动。
+- 已知限制：只支持行内匹配（查找框为单行输入，不会产生跨行查询）；终端软折行时一行被拆成多个物理行，
+  查询不会跨物理行拼接；备用屏幕（vim/less 等）只有当前屏幕内容可搜索，没有独立历史。
 
 ---
 
@@ -433,6 +467,33 @@ impl Terminal {
 }
 ```
 
+搜索相关结构（`terminal.rs` / `ui.rs`）：
+
+```rust
+/// 终端搜索命中（绝对行号 + 单元格列区间，右端不含）
+pub struct TerminalSearchHit {
+    pub row: usize,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// 终端搜索快照：滚动历史 + 当前屏幕的纯文本 + 行到单元格映射
+pub struct TerminalSearchSnapshot {
+    pub text: String,          // 行间以 \n 分隔，可直接交给通用 find_all
+    lines: Vec<TerminalSearchLine>,
+    history_rows: usize,
+    screen_rows: u16,
+}
+
+/// 界面侧查找状态（全局一份，切换标签时重建快照）
+struct TerminalSearchState {
+    find: FindState,
+    snapshot: TerminalSearchSnapshot,
+    content_dirty: bool,
+    last_rebuild: Option<std::time::Instant>,
+}
+```
+
 ---
 
 ## 五、数据库设计
@@ -523,6 +584,7 @@ src/plugins/ssh_client/
 | 2.7 | 终端复制粘贴 | 鼠标拖选、快捷键及右键菜单 | `terminal.rs` + `models.rs` + `ui.rs` | ✅ |
 | 2.8 | 终端单词级编辑 | Ctrl+左右箭头按单词移动、Ctrl+Backspace 删除前一个单词 | `ui.rs` | ✅ |
 | 2.9 | 会话标签快捷键 | Ctrl+Tab / Ctrl+Shift+Tab 循环切换标签，不向远端发送 Tab | `ui.rs` | ✅ |
+| 2.10 | 终端输出搜索 | Ctrl+F 搜索滚动历史 + 屏幕，高亮并滚动到命中；Esc 关闭 | `terminal.rs` + `ui.rs` | ✅ |
 
 ### 第三阶段：SFTP + 增强功能（步骤 8-10）
 
@@ -557,6 +619,7 @@ src/plugins/ssh_client/
 | 终端配色 | 深/浅主题各一套 16 色调色板，支持 256 色索引与灰阶 |
 | 终端滚动与历史 | 滚轮每格滚动 3 行，右侧滚动条支持拖动定位与翻页 |
 | 会话标签快捷键 | Ctrl+Tab 下一个标签、Ctrl+Shift+Tab 上一个标签，循环切换且不向远端发送 Tab |
+| 终端输出搜索 | Ctrl+F 打开、Esc 关闭；跨历史与屏幕查找，命中高亮并滚动到可见位置；查找栏打开时按键不转发 |
 | 终端鼠标选区 | 正向、反向、跨行拖选及越界钳制正确 |
 | 终端底部光标 | 普通窗口与最大化窗口中最后一行光标均有安全间距并正常闪烁 |
 | SFTP 上传 | 本地文件成功传输到远程 |
@@ -771,6 +834,53 @@ egui 侧无干扰（`EventFilter` 只涉及 tab、方向键与 escape，不会�
 `cargo test ssh_client` 82 项全部通过；`cargo build`、`cargo build --release` 通过；
 `rustfmt --check` 对本次改动文件无差异，`cargo clippy --all-targets` 无新增告警
 （bin 66 项、test 69 项与改动前一致）。
+
+### 11.9 终端输出搜索（2026-12-10）
+
+需求：SSH 客户端支持搜索当前终端输出的内容，命中后高亮并自动滚动；只读，不提供替换。
+
+可行性结论：**可行**。终端内容由 `vt100` 解析为固定网格，历史与屏幕都可通过滚动偏移读取；
+代价是需要一次全量快照扫描（历史最多 10000 行），因此按 200ms 限流，不影响终端输入与渲染主流程。
+
+完成结果：
+
+- `terminal.rs`：新增 `TerminalSearchSnapshot` / `TerminalSearchHit` 与
+  `TerminalEmulator::search_snapshot()`。快照按「历史 + 屏幕」顺序收集全部行，
+  临时移动滚动偏移后恢复；每行记录字符到单元格列的映射（宽字符占两列、空单元格按空格、行尾空格裁掉）。
+  `locate()` 把通用 `MatchRange` 还原为行列坐标，`visible_row()` / `scrollback_to_reveal()`
+  负责当前窗口可见性与滚动定位。
+- `ui.rs`：新增 `TerminalSearchState`（`FindState` + 快照 + 失效标记 + 重建时间）与
+  `Ctrl+F` / `Esc` 处理。快捷键必须在 `process_terminal_input` 之前消费；查找栏打开期间不再把键盘
+  转发给远端（否则会被终端吞掉），滚轮仍可滚动历史。查找栏复用 `utils::find::show_find_bar()`，
+  不显示替换区。
+- 命中高亮：按当前滚动偏移把绝对行折算为屏幕行，使用与光标/选区一致的
+  `TerminalTextLayout::column_span()` 求 x，普通命中淡色、当前命中浓色 + 描边；点击「🔍 查找」
+  按钮或 Ctrl+F 打开，Esc / ✕ 关闭。查找栏放在 `egui::Area` 浮层中（终端左上角），
+  **不占用终端布局高度**，因此打开搜索不会改变行列、不会触发远端 PTY 重排。
+- 失效与限流：新输出、窗口尺寸变化、标签切换、进入 SFTP 子页、断开连接都会使快照失效；
+  打开搜索 / 切换标签 / 尺寸变化立即重建，持续输出按 200ms 限流；跳转前若快照仍脏则先强制重建。
+  顶部标签栏点击、返回列表、工具条「会话」、新建连接等入口统一走 `set_active_tab()` 触发失效。
+- 边界：软折行按物理行分别搜索（查询不跨行）、备用屏幕（vim/less）只有当前屏幕可搜索；
+  查找框为单行，不支持正则与跨行查询。
+
+测试覆盖（新增 8 项）：
+
+- `terminal::tests::search_snapshot_covers_history_and_screen`：8 行历史 + 3 行屏幕，`L5` 定位到第 6 个绝对行。
+- `terminal::tests::search_snapshot_preserves_scrollback_and_reveals_hits`：读取快照不改变滚动偏移，
+  最早历史行可通过 `scrollback_to_reveal` 滚动到可见。
+- `terminal::tests::search_snapshot_maps_wide_character_columns`：中文宽字符占两列、其后 ASCII 列号不偏移。
+- `ui::tests::terminal_search_shortcut_opens_and_escape_closes`：Ctrl+F 打开并请求重建快照，Esc 关闭。
+- `ui::tests::terminal_search_jumps_to_history_match`：真实查找命中历史行并设置正确滚动偏移。
+- `ui::tests::terminal_search_renders_without_panic`：带查找栏渲染终端一帧，验证高亮绘制路径无 panic。
+- `ui::tests::terminal_search_highlights_visible_matches_beyond_thousand`：2000 条匹配时先按可见行过滤，
+  视口内命中不被前 1000 条历史命中截掉。
+- `ui::tests::switching_active_tab_invalidates_terminal_search_snapshot`：切换活动标签后快照失效、
+  当前命中清除，重建后快照来自新标签。
+
+验证说明：`cargo test` 338 通过 / 1 忽略（跳过 3 项 PBKDF2 性能用例：本机 debug 构建下约 8s，
+超过用例阈值，与本次改动无关）；SSH 模块共 90 项测试全部通过（terminal 21 项、ui 45 项，
+其余为 crypto/models/sftp/store）；`cargo build` 无新增告警、`cargo build --release` 构建成功。
+界面交互（搜索栏浮层位置、长输出高亮滚动）待人工验证。
 
 ---
 

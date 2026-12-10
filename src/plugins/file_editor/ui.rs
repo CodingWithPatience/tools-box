@@ -11,6 +11,7 @@ use egui::text::LayoutJob;
 use egui::{Context, RichText, Ui};
 use rusqlite::Connection;
 
+use crate::utils::find::{self, FindBarConfig, FindState};
 use crate::utils::highlight::SyntaxHighlighter;
 
 use super::document;
@@ -30,8 +31,6 @@ const MIN_EDITOR_ROWS: f32 = 6.0;
 const MAX_EDITOR_ROWS: f32 = 400.0;
 /// 参与语法着色的最大文本长度（字节）：超过后按纯文本布局，避免拖慢输入
 const HIGHLIGHT_MAX_BYTES: usize = 128 * 1024;
-/// 单帧最多高亮的匹配数量（极端情况下避免绘制过多矩形）
-const MAX_HIGHLIGHTED_MATCHES: usize = 1000;
 
 /// 当前打开的弹窗
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,122 +142,6 @@ fn should_highlight_text(len: usize) -> bool {
     len <= HIGHLIGHT_MAX_BYTES
 }
 
-/// 一次查找命中的位置（同时给出字节与字符区间）
-///
-/// 字节区间用于文本切片，字符区间用于设置编辑器光标（`CCursor` 按字符计数）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MatchRange {
-    /// 起始字节偏移
-    start_byte: usize,
-    /// 结束字节偏移（不含）
-    end_byte: usize,
-    /// 起始字符下标
-    start_char: usize,
-    /// 结束字符下标（不含）
-    end_char: usize,
-}
-
-/// 判断 `byte` 处是否匹配 `query`，返回命中的结束字节偏移
-///
-/// `byte` 必须是字符边界（调用方均来自 `char_indices()` 或既有命中位置）。
-fn match_at(text: &str, byte: usize, query_chars: &[char], match_case: bool) -> Option<usize> {
-    let mut end = byte;
-    let mut chars = text[byte..].chars();
-
-    for expected in query_chars {
-        let actual = chars.next()?;
-        let equal = if match_case {
-            actual == *expected
-        } else if actual.is_ascii() && expected.is_ascii() {
-            // ASCII 快路径：避免每字符两次 to_lowercase 折叠（大文本查找会明显变慢）
-            actual.eq_ignore_ascii_case(expected)
-        } else {
-            actual.to_lowercase().eq(expected.to_lowercase())
-        };
-        if !equal {
-            return None;
-        }
-        end += actual.len_utf8();
-    }
-
-    Some(end)
-}
-
-/// 收集文本中的全部命中（按出现顺序，不重叠）
-///
-/// 查找栏需要"匹配总数"与"高亮所有匹配"，因此一次扫描出全部命中并缓存；
-/// 命中区间与 [`match_at`] 使用同一套比较规则，保证与替换行为一致。
-///
-/// 字符下标在扫描过程中**递推**得到（`char_index`）：若对每个命中回头执行
-/// `text[..byte].chars().count()`，复杂度会退化为 O(命中数 × 文本长度)，
-/// 在 2 MB 文本 + 单字符查询下会造成秒级卡顿。
-fn find_all(text: &str, query: &str, match_case: bool) -> Vec<MatchRange> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let query_chars: Vec<char> = query.chars().collect();
-    let mut matches = Vec::new();
-    let mut cursor = 0;
-
-    for (char_index, (byte, _)) in text.char_indices().enumerate() {
-        if byte >= cursor
-            && let Some(end) = match_at(text, byte, &query_chars, match_case)
-        {
-            matches.push(MatchRange {
-                start_byte: byte,
-                end_byte: end,
-                start_char: char_index,
-                // 一次命中恰好覆盖查询的字符数
-                end_char: char_index + query_chars.len(),
-            });
-            cursor = end;
-        }
-    }
-
-    matches
-}
-
-/// 全部替换（不重叠），返回新文本与替换次数
-fn replace_all(text: &str, query: &str, replacement: &str, match_case: bool) -> (String, usize) {
-    if query.is_empty() {
-        return (text.to_string(), 0);
-    }
-    let query_chars: Vec<char> = query.chars().collect();
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut count = 0;
-
-    for (byte, _) in text.char_indices() {
-        if byte < cursor {
-            continue;
-        }
-        if let Some(end) = match_at(text, byte, &query_chars, match_case) {
-            result.push_str(&text[cursor..byte]);
-            result.push_str(replacement);
-            cursor = end;
-            count += 1;
-        }
-    }
-
-    result.push_str(&text[cursor..]);
-    (result, count)
-}
-
-/// 判断一段文本是否与查找内容完全一致
-fn matches_query(slice: &str, query: &str, match_case: bool) -> bool {
-    let query_chars: Vec<char> = query.chars().collect();
-    match_at(slice, 0, &query_chars, match_case) == Some(slice.len())
-}
-
-/// 计算字节偏移所在的行号（从 1 开始）
-///
-/// 偏移不是字符边界或超出文本长度时按文本末尾处理，不会 panic。
-fn line_number(text: &str, byte: usize) -> usize {
-    let end = byte.min(text.len());
-    let prefix = text.get(..end).unwrap_or(text);
-    prefix.matches('\n').count() + 1
-}
-
 /// 编辑区应显示的行数：按可用高度换算，让编辑器占满可见区域
 ///
 /// `f32 → usize` 没有标准转换实现，这里先把结果夹取到
@@ -338,24 +221,6 @@ fn plain_layout_job(text: &str, font_size: f32) -> LayoutJob {
         },
     );
     job
-}
-
-/// `Ctrl+F` 是否应由本插件接管
-///
-/// 该组合键同时是 app 级的"聚焦插件搜索框"快捷键，约定：
-/// - 编辑器有焦点（正在编辑文件）或查找栏已打开时由本插件接管；
-/// - 焦点在**其它文本输入框**（全局搜索框、别的插件的输入框）时不接管，留给全局搜索；
-/// - 焦点不在任何输入上（例如刚点过左侧文件列表）时也接管——此时用户显然在本插件里操作。
-///
-/// `editor_had_focus` 必须传**上一帧**的状态：app 的 `handle_shortcuts` 在本插件之前执行，
-/// 且 egui 的 `request_focus` 当帧立即生效——按 Ctrl+F 的那一帧，焦点已被全局搜索框抢走，
-/// 用当帧状态判断会永远判否，查找栏就打不开了。
-fn should_capture_find_shortcut(
-    editor_had_focus: bool,
-    find_visible: bool,
-    other_text_input_focused: bool,
-) -> bool {
-    editor_had_focus || find_visible || !other_text_input_focused
 }
 
 /// 一次布局除文本内容外的参数（与文本内容一起构成缓存键）
@@ -473,8 +338,6 @@ impl HighlightJobCache {
 
 /// 编辑器的固定标识（查找替换需要读写它的光标状态）
 const EDITOR_ID_SALT: &str = "file_editor_editor";
-/// 查找输入框的固定标识（需要在渲染它之前判断焦点并消费 ↑/↓/回车）
-const FIND_QUERY_ID_SALT: &str = "file_editor_find_query";
 /// 编辑器滚动区的固定标识（行号列要读回它的滚动偏移）
 const EDITOR_SCROLL_ID_SALT: &str = "file_editor_scroll";
 /// 编辑器文本内边距（行号对齐依赖它，必须与 `TextEdit::margin` 设置的一致）
@@ -643,120 +506,6 @@ impl LineNumberGutter {
         }
     }
 }
-/// 查找命中高亮的底色
-///
-/// 用低透明度底色 + 描边：高亮叠在语法着色文字之上，
-/// 底色太实（或用预乘 alpha 传非预乘分量）都会把正文压得看不清。
-fn find_highlight_fill(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgba_unmultiplied(0xE0, 0xC0, 0x40, 0x38)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(0xB0, 0x7A, 0x00, 0x2E)
-    }
-}
-
-/// 查找命中高亮的描边（低透明度底色下依然能一眼看到命中范围）
-fn find_highlight_stroke(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(0xE0, 0xC0, 0x40)
-    } else {
-        egui::Color32::from_rgb(0xA0, 0x6A, 0x00)
-    }
-}
-
-/// 非当前命中项的底色（比当前项更淡，用于"高亮所有匹配"）
-fn find_other_fill(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgba_unmultiplied(0xE0, 0xC0, 0x40, 0x1F)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(0xB0, 0x7A, 0x00, 0x1A)
-    }
-}
-
-/// 命中区间在当前布局中的矩形（与光标定位共用同一套字符下标）
-fn match_rect(galley: &egui::Galley, range: MatchRange) -> egui::Rect {
-    let start = galley.pos_from_ccursor(egui::text::CCursor::new(range.start_char));
-    let end = galley.pos_from_ccursor(egui::text::CCursor::new(range.end_char));
-
-    start.union(end)
-}
-
-/// 查找 / 替换状态
-#[derive(Default)]
-struct FindState {
-    /// 是否展开查找栏
-    visible: bool,
-    /// 查找内容
-    query: String,
-    /// 替换内容
-    replace: String,
-    /// 是否区分大小写
-    match_case: bool,
-    /// 当前命中（用于替换与"替换全部"的起点计算）
-    current: Option<MatchRange>,
-    /// 下一次查找的起始字节偏移（替换后从这里继续）
-    anchor: Option<usize>,
-    /// 上一次动作是替换（用于把"已替换"与"下一处命中"合并成一条提示）
-    replaced_once: bool,
-    /// 待应用到编辑器的选区（字符下标区间）
-    pending_selection: Option<(usize, usize)>,
-    /// 是否需要把选区滚动到可见区域（egui 只在交互改变选区时自动滚动）
-    pending_scroll: bool,
-    /// 是否需要把键盘焦点交给查找输入框（Ctrl+F 打开或工具条打开时置位）
-    focus_requested: bool,
-    /// 结果提示
-    message: String,
-    /// 全部命中（按出现顺序），用于匹配总数、序号与高亮所有匹配
-    matches: Vec<MatchRange>,
-    /// 命中列表对应的查找内容
-    matches_query: String,
-    /// 命中列表对应的大小写规则
-    matches_match_case: bool,
-    /// 命中列表是否已失效（文本被编辑、替换、重载后置位）
-    matches_stale: bool,
-}
-
-impl FindState {
-    /// 按需重算命中列表（文本、查找内容或大小写规则变化时）
-    fn ensure_matches(&mut self, text: &str) {
-        if !self.matches_stale
-            && self.matches_query == self.query
-            && self.matches_match_case == self.match_case
-        {
-            return;
-        }
-
-        self.matches = find_all(text, &self.query, self.match_case);
-        self.matches_query.clear();
-        self.matches_query.push_str(&self.query);
-        self.matches_match_case = self.match_case;
-        self.matches_stale = false;
-    }
-
-    /// 把命中列表标记为失效（下一次查找时重算）
-    fn invalidate_matches(&mut self) {
-        self.matches_stale = true;
-    }
-
-    /// 当前命中在命中列表中的序号（从 1 开始）
-    ///
-    /// 命中列表按位置有序，用二分查找避免每帧线性扫描。
-    fn ordinal(&self) -> Option<usize> {
-        self.index_of(self.current?).map(|index| index + 1)
-    }
-
-    /// 命中在列表中的下标（列表有序，二分查找）
-    fn index_of(&self, range: MatchRange) -> Option<usize> {
-        let index = self
-            .matches
-            .partition_point(|found| found.start_char < range.start_char);
-        self.matches
-            .get(index)
-            .filter(|found| found.start_char == range.start_char)
-            .map(|_| index)
-    }
-}
-
 /// 常用文件编辑器界面状态
 pub struct FileEditorUi {
     /// 自定义目录
@@ -797,7 +546,7 @@ pub struct FileEditorUi {
     find: FindState,
     /// 编辑器的持久 Id（查找结果要读写它的光标状态；同时便于测试断言）
     editor_id: Option<egui::Id>,
-    /// 上一帧编辑器是否持有键盘焦点（Ctrl+F 判定必须用它，见 `should_capture_find_shortcut`）
+    /// 上一帧编辑器是否持有键盘焦点（Ctrl+F 判定必须用它，见 `find::should_capture_find_shortcut`）
     editor_had_focus: bool,
     /// 列表是否按最近打开时间排序
     sort_by_recent: bool,
@@ -877,27 +626,18 @@ impl FileEditorUi {
             actions.push(Action::SaveActive);
         }
 
+        // 当前帧开始时编辑器是否持有焦点：记录给下一帧的 Ctrl+F 判定使用
+        let editor_focused_now = self
+            .editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
+
         // Ctrl+F：与 app 级"聚焦插件搜索框"共用该快捷键。
         // 判定用**上一帧**的编辑器焦点：app 的 handle_shortcuts 在本插件之前执行，
         // 且 egui 的 request_focus 当帧立即生效——按键这一帧焦点已被搜索框抢走。
         // 接管后把焦点请求交给查找输入框（本插件渲染更晚，最后一次请求生效）。
-        let editor_focused_now = self
-            .editor_id
-            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
-        let other_text_input_focused =
-            ui.ctx().wants_keyboard_input() && !self.editor_had_focus && !self.find.visible;
-        if should_capture_find_shortcut(
-            self.editor_had_focus,
-            self.find.visible,
-            other_text_input_focused,
-        ) && ui
-            .ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F))
-        {
-            self.find.visible = true;
-            self.find.focus_requested = true;
+        if find::handle_find_shortcut(ui.ctx(), &mut self.find, self.editor_had_focus) {
             log::info!(
-                "常用文件编辑器：Ctrl+F 打开查找栏（上一帧编辑器焦点={}, 其它输入框焦点={other_text_input_focused}）",
+                "常用文件编辑器：Ctrl+F 打开查找栏（上一帧编辑器焦点={}）",
                 self.editor_had_focus
             );
         }
@@ -1039,10 +779,10 @@ impl FileEditorUi {
                 actions.push(Action::SaveAsActive);
             }
 
-            let find_visible = self.find.visible;
+            let find_visible = self.find.is_visible();
             if ui
                 .add_enabled(has_tab, egui::SelectableLabel::new(find_visible, "🔍 查找"))
-                .on_hover_text("查找 / 替换（Ctrl+F 保留给全局插件搜索）")
+                .on_hover_text("查找 / 替换（Ctrl+F：焦点在编辑器时由本插件接管）")
                 .clicked()
             {
                 actions.push(Action::ToggleFind);
@@ -1230,7 +970,7 @@ impl FileEditorUi {
         self.render_editor_toolbar(ui, active, actions);
         self.render_tab_message(ui, active);
 
-        if self.find.visible {
+        if self.find.is_visible() {
             self.render_find_bar(ui, actions);
         }
 
@@ -1288,19 +1028,7 @@ impl FileEditorUi {
                     // 直接传 `&str` 会得到另一个 Id，于是选区被写到别的状态槽位（编辑器读不到）。
                     let editor_id = ui.make_persistent_id(egui::Id::new(EDITOR_ID_SALT));
                     *editor_id_slot = Some(editor_id);
-                    if let Some((start, end)) = find.pending_selection.take() {
-                        let mut text_state =
-                            egui::text_edit::TextEditState::load(ui.ctx(), editor_id)
-                                .unwrap_or_default();
-                        text_state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(start),
-                                egui::text::CCursor::new(end),
-                            )));
-                        text_state.store(ui.ctx(), editor_id);
-                        find.pending_scroll = true;
-                    }
+                    find::apply_pending_selection(ui.ctx(), editor_id, find);
 
                     // 编辑区占满可见高度：行数按可用高度换算，长文本继续往下滚
                     // 行高取"原始值与取整值的较大者"：TextEdit 的 desired_height 用原始值，
@@ -1347,8 +1075,7 @@ impl FileEditorUi {
                     if response.changed() {
                         tab.dirty = true;
                         // 文本被编辑后原命中位置与命中列表都失效，需重新查找
-                        find.current = None;
-                        find.pending_selection = None;
+                        find.clear_current();
                         find.invalidate_matches();
                     }
 
@@ -1356,10 +1083,10 @@ impl FileEditorUi {
                     // 而查找时焦点在查找框里，所以这里在文本之上自绘：
                     // 先铺所有匹配（淡色），再把当前选中项画在最上层（浓色 + 描边）。
                     // 关栏后不绘制；绘制前按当前文本校正命中列表（命中缓存时为 O(1)）。
-                    if find.visible {
+                    if find.is_visible() {
                         find.ensure_matches(&tab.text);
                     }
-                    if find.visible && !find.matches.is_empty() {
+                    if find.is_visible() && !find.matches().is_empty() {
                         let job = cache.job(
                             highlighter,
                             &tab.text,
@@ -1371,56 +1098,27 @@ impl FileEditorUi {
                             },
                         );
                         let galley = ui.fonts(|fonts| fonts.layout_job(job));
-                        let origin = response.rect.min.to_vec2();
-                        let painter = ui.painter();
-                        let other_fill = find_other_fill(dark);
-
-                        for found in find.matches.iter().take(MAX_HIGHLIGHTED_MATCHES) {
-                            if Some(*found) == find.current {
-                                continue; // 当前项用浓色单独画，避免两层底色叠加
-                            }
-                            let rect = match_rect(&galley, *found).translate(origin);
-                            if ui.is_rect_visible(rect) {
-                                painter.rect_filled(rect, egui::CornerRadius::same(2), other_fill);
-                            }
-                        }
-
-                        if let Some(current) = find.current {
-                            let rect = match_rect(&galley, current).translate(origin);
-                            if ui.is_rect_visible(rect) {
-                                painter.rect(
-                                    rect.expand(1.0),
-                                    egui::CornerRadius::same(2),
-                                    find_highlight_fill(dark),
-                                    egui::Stroke::new(1.0, find_highlight_stroke(dark)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                        }
+                        // `TextEdit::show` 返回的 `response.rect` 已是扣除内边距的内框，
+                        // galley 正是从它的左上角开始绘制（egui builder.rs:429-436）。
+                        let origin = response.rect.min;
+                        find::paint_matches(ui, &galley, origin, find.matches(), find.current());
                     }
 
                     // egui 只在"本帧交互改变选区"时自动滚动，外部设置的查找选区需要手动滚动到可见区域
-                    if find.pending_scroll {
-                        find.pending_scroll = false;
-                        if let Some(range) = find.current {
-                            let job = cache.job(
-                                highlighter,
-                                &tab.text,
-                                LayoutParams {
-                                    language: language_ref,
-                                    font_size,
-                                    dark,
-                                    font_revision,
-                                },
-                            );
-                            let galley = ui.fonts(|fonts| fonts.layout_job(job));
-                            let cursor_rect =
-                                galley.pos_from_ccursor(egui::text::CCursor::new(range.end_char));
-                            ui.scroll_to_rect(
-                                cursor_rect.translate(response.rect.min.to_vec2()),
-                                None,
-                            );
-                        }
+                    if find.pending_scroll() {
+                        let job = cache.job(
+                            highlighter,
+                            &tab.text,
+                            LayoutParams {
+                                language: language_ref,
+                                font_size,
+                                dark,
+                                font_revision,
+                            },
+                        );
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        let origin = response.rect.min;
+                        find::scroll_to_current(ui, &galley, origin, find);
                     }
                 });
 
@@ -1449,7 +1147,8 @@ impl FileEditorUi {
 
     /// 渲染查找 / 替换栏
     ///
-    /// 不做 Ctrl+F 绑定：`Ctrl+F` 由 app 级快捷键用于聚焦全局插件搜索框。
+    /// 不做 Ctrl+F 绑定：`Ctrl+F` 由 [`find::handle_find_shortcut`] 统一处理，
+    /// 与 app 级「聚焦插件搜索框」共用并判定归属。
     fn render_find_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         // 只读预览（超过 2 MB 只加载前 2 MB）不允许替换
         let read_only = self
@@ -1463,129 +1162,31 @@ impl FileEditorUi {
             find.ensure_matches(&tabs[index].text);
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("🔍");
+        let config = FindBarConfig::new("file_editor_find")
+            .with_replace(!read_only)
+            .with_read_only_hint("只读预览不可替换");
+        let response = find::show_find_bar(ui, &mut self.find, &config, |_| false);
 
-            let query_id = ui.make_persistent_id(egui::Id::new(FIND_QUERY_ID_SALT));
-
-            // 跳转键必须在渲染查找框**之前**消费：单行输入框自己会吃掉回车并主动失焦，
-            // 若等控件处理完再判断，回车已经被消费、焦点也已交还，后续按键就失效了。
-            // 约定（类似 IDEA）：↓ / 回车 = 下一个，↑ / Shift+回车 = 上一个；
-            // 只在查找框持有焦点时处理，编辑器里的 ↑/↓ 仍然是移动光标。
-            if ui.ctx().memory(|memory| memory.has_focus(query_id)) {
-                let (previous, next) = ui.input_mut(|input| {
-                    let previous = input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
-                        || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
-                    let next = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
-                    (previous, next)
-                });
-
-                if previous {
-                    actions.push(Action::FindPrev);
-                } else if next {
-                    actions.push(Action::FindNext);
-                }
-            }
-
-            let query = ui.add(
-                egui::TextEdit::singleline(&mut self.find.query)
-                    .id(query_id)
-                    .desired_width(180.0)
-                    .hint_text("查找内容（↑/↓ 跳转，回车=下一个）"),
-            );
-            if self.find.focus_requested {
-                query.request_focus();
-                self.find.focus_requested = false;
-            }
-            if query.changed() {
-                self.find.invalidate_matches();
-            }
-
-            if ui.button("↑").on_hover_text("上一个匹配（↑ 键）").clicked() {
-                actions.push(Action::FindPrev);
-            }
-            if ui
-                .button("↓")
-                .on_hover_text("下一个匹配（↓ 键或回车）")
-                .clicked()
-            {
-                actions.push(Action::FindNext);
-            }
-
-            let total = self.find.matches.len();
-            let ordinal = self.find.ordinal().unwrap_or(0);
-            if total > 0 {
-                ui.label(format!("{ordinal}/{total}"));
-            } else if !self.find.query.is_empty() {
-                ui.weak("0/0");
-            }
-            if total > MAX_HIGHLIGHTED_MATCHES {
-                ui.weak(format!("仅高亮前 {MAX_HIGHLIGHTED_MATCHES} 处"));
-            }
-
-            if ui
-                .checkbox(&mut self.find.match_case, "区分大小写")
-                .changed()
-            {
-                // 匹配规则变了，旧命中作废
-                self.find.current = None;
-                self.find.anchor = None;
-                self.find.invalidate_matches();
-            }
-            ui.separator();
-
-            ui.label("替换为");
-            let replacement = ui.add(
-                egui::TextEdit::singleline(&mut self.find.replace)
-                    .desired_width(180.0)
-                    .hint_text("替换内容"),
-            );
-            if replacement.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                actions.push(Action::ReplaceOne);
-            }
-
-            if ui
-                .add_enabled(
-                    self.find.current.is_some() && !read_only,
-                    egui::Button::new("替换"),
-                )
-                .on_hover_text("替换当前匹配并跳到下一个")
-                .clicked()
-            {
-                actions.push(Action::ReplaceOne);
-            }
-            if ui
-                .add_enabled(
-                    !self.find.query.is_empty() && !read_only,
-                    egui::Button::new("全部替换"),
-                )
-                .clicked()
-            {
-                actions.push(Action::ReplaceAll);
-            }
-
-            if read_only {
-                ui.weak("只读预览不可替换");
-            } else if !self.find.message.is_empty() {
-                ui.weak(&self.find.message);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").on_hover_text("关闭查找栏").clicked() {
-                    actions.push(Action::ToggleFind);
-                }
-            });
-        });
-        ui.separator();
+        if response.previous {
+            actions.push(Action::FindPrev);
+        }
+        if response.next {
+            actions.push(Action::FindNext);
+        }
+        if response.replace_one {
+            actions.push(Action::ReplaceOne);
+        }
+        if response.replace_all {
+            actions.push(Action::ReplaceAll);
+        }
+        if response.close {
+            actions.push(Action::ToggleFind);
+        }
     }
 
     /// 清除当前查找命中（切换标签或重新打开文件后原位置失效）
     fn clear_find_match(&mut self) {
-        self.find.current = None;
-        self.find.anchor = None;
-        self.find.pending_selection = None;
-        self.find.pending_scroll = false;
+        self.find.clear_current();
         self.find.invalidate_matches();
     }
 
@@ -1597,63 +1198,9 @@ impl FileEditorUi {
         let Some(index) = self.active_tab.filter(|index| *index < self.tabs.len()) else {
             return;
         };
-        if self.find.query.is_empty() {
-            self.find.message = "请输入查找内容".to_string();
-            return;
-        }
 
         let (tabs, find) = (&self.tabs, &mut self.find);
-        let text = &tabs[index].text;
-        find.ensure_matches(text);
-
-        if find.matches.is_empty() {
-            find.message = if find.replaced_once {
-                "已替换 1 处 · 未找到更多匹配".to_string()
-            } else {
-                "未找到匹配".to_string()
-            };
-            find.replaced_once = false;
-            find.current = None;
-            return;
-        }
-
-        let total = find.matches.len();
-        let current_index = find.current.and_then(|current| find.index_of(current));
-        let anchor = find.anchor.unwrap_or(if forward { 0 } else { text.len() });
-
-        let next_index = match (current_index, forward) {
-            (Some(index), true) => (index + 1) % total,
-            (Some(index), false) => (index + total - 1) % total,
-            (None, true) => {
-                // 锚点之后的第一处；锚点在文末时环绕到第一处
-                find.matches
-                    .partition_point(|found| found.start_byte < anchor)
-                    % total
-            }
-            (None, false) => {
-                // 锚点之前的最后一处；锚点在开头时环绕到最后一处
-                let before = find
-                    .matches
-                    .partition_point(|found| found.end_byte <= anchor);
-                if before == 0 { total - 1 } else { before - 1 }
-            }
-        };
-
-        let found = find.matches[next_index];
-        let line = line_number(text, found.start_byte);
-        find.message = if find.replaced_once {
-            format!("已替换 1 处 · 下一处第 {line} 行")
-        } else {
-            format!("第 {line} 行")
-        };
-        find.replaced_once = false;
-        find.anchor = Some(if forward {
-            found.end_byte
-        } else {
-            found.start_byte
-        });
-        find.current = Some(found);
-        find.pending_selection = Some((found.start_char, found.end_char));
+        find.step(&tabs[index].text, forward);
     }
 
     /// 替换当前匹配，并把查找起点移到替换内容之后
@@ -1661,12 +1208,12 @@ impl FileEditorUi {
         let Some(index) = self.active_tab.filter(|index| *index < self.tabs.len()) else {
             return;
         };
-        if self.find.query.is_empty() {
-            self.find.message = "请输入查找内容".to_string();
+        if self.find.query().is_empty() {
+            self.find.set_message("请输入查找内容");
             return;
         }
         if self.tabs[index].read_only {
-            self.find.message = "只读预览不可替换".to_string();
+            self.find.set_message("只读预览不可替换");
             log::info!(
                 "常用文件编辑器忽略只读标签的替换请求: {}",
                 self.tabs[index].path.display()
@@ -1677,28 +1224,13 @@ impl FileEditorUi {
         let (tabs, find) = (&mut self.tabs, &mut self.find);
         let tab = &mut tabs[index];
 
-        // 只有当前命中仍与查找内容一致时才替换（文本可能已被手动编辑）
-        let valid = find.current.filter(|range| {
-            tab.text
-                .get(range.start_byte..range.end_byte)
-                .is_some_and(|slice| matches_query(slice, &find.query, find.match_case))
-        });
-        let Some(range) = valid else {
-            find.current = None;
-            find.message = "请先查找匹配".to_string();
-            return;
-        };
-
-        tab.text
-            .replace_range(range.start_byte..range.end_byte, &find.replace);
-        tab.dirty = true;
-        find.anchor = Some(range.start_byte + find.replace.len());
-        find.current = None;
-        find.pending_selection = None;
-        find.replaced_once = true;
-        find.invalidate_matches();
-        find.message = "已替换 1 处".to_string();
-        log::info!("常用文件编辑器替换一处: {}", tab.path.display());
+        match find.replace_current(&mut tab.text) {
+            find::ReplaceOutcome::Replaced { .. } => {
+                tab.dirty = true;
+                log::info!("常用文件编辑器替换一处: {}", tab.path.display());
+            }
+            find::ReplaceOutcome::NoCurrent | find::ReplaceOutcome::EmptyQuery => {}
+        }
     }
 
     /// 替换当前标签中的全部匹配
@@ -1706,12 +1238,12 @@ impl FileEditorUi {
         let Some(index) = self.active_tab.filter(|index| *index < self.tabs.len()) else {
             return;
         };
-        if self.find.query.is_empty() {
-            self.find.message = "请输入查找内容".to_string();
+        if self.find.query().is_empty() {
+            self.find.set_message("请输入查找内容");
             return;
         }
         if self.tabs[index].read_only {
-            self.find.message = "只读预览不可替换".to_string();
+            self.find.set_message("只读预览不可替换");
             log::info!(
                 "常用文件编辑器忽略只读标签的替换请求: {}",
                 self.tabs[index].path.display()
@@ -1721,23 +1253,13 @@ impl FileEditorUi {
 
         let (tabs, find) = (&mut self.tabs, &mut self.find);
         let tab = &mut tabs[index];
-        let (text, count) = replace_all(&tab.text, &find.query, &find.replace, find.match_case);
 
-        if count == 0 {
-            find.current = None;
-            find.message = "未找到匹配".to_string();
-            return;
+        if let Some(count) = find.replace_all_in(&mut tab.text)
+            && count > 0
+        {
+            tab.dirty = true;
+            log::info!("常用文件编辑器替换全部: {} 处", count);
         }
-
-        tab.text = text;
-        tab.dirty = true;
-        find.current = None;
-        find.anchor = None;
-        find.pending_selection = None;
-        find.replaced_once = false;
-        find.invalidate_matches();
-        find.message = format!("已替换 {count} 处");
-        log::info!("常用文件编辑器替换全部: {} 处", count);
     }
 
     /// 渲染标签栏
@@ -2260,15 +1782,12 @@ impl FileEditorUi {
                     }
                 }
                 Action::ToggleFind => {
-                    let closing = self.find.visible;
-                    self.find.visible = !closing;
-                    if closing {
+                    if self.find.is_visible() {
                         // 关栏即结束查找：清掉命中，避免高亮残留或画在旧位置上
-                        self.clear_find_match();
-                        self.find.matches.clear();
+                        self.find.close();
                     } else {
                         // 打开查找栏时把输入焦点交给查找框
-                        self.find.focus_requested = true;
+                        self.find.open();
                     }
                 }
                 Action::FindNext => self.find_in_active(true),
@@ -2601,12 +2120,12 @@ mod tests {
     use super::{
         EDITOR_DESIRED_ROWS, EDITOR_MARGIN, FileEditorUi, HIGHLIGHT_MAX_BYTES, HighlightJobCache,
         LINE_NUMBER_INSET, LayoutParams, active_after_close, apply_saved_as, editor_content_height,
-        editor_rows, find_all, find_highlight_fill, find_other_fill, line_number,
-        line_number_digits, line_number_gutter_width, line_number_x, lines_to_f32, replace_all,
-        should_capture_find_shortcut, should_highlight_text, should_persist_width,
-        sort_files_by_recent, text_line_count, visible_line_range,
+        editor_rows, line_number_digits, line_number_gutter_width, line_number_x, lines_to_f32,
+        should_highlight_text, should_persist_width, sort_files_by_recent, text_line_count,
+        visible_line_range,
     };
     use crate::plugins::file_editor::store;
+    use crate::utils::find::{self, highlight_fill, other_fill};
     use crate::utils::highlight::SyntaxHighlighter;
     use rusqlite::Connection;
     use std::fs;
@@ -2865,7 +2384,7 @@ mod tests {
     fn finds_all_matches_with_and_without_case() {
         let text = "Name = a\nname = b\n";
 
-        let insensitive = find_all(text, "name", false);
+        let insensitive = find::find_all(text, "name", false);
         assert_eq!(insensitive.len(), 2, "不区分大小写应命中两处");
         assert_eq!(
             &text[insensitive[0].start_byte..insensitive[0].end_byte],
@@ -2876,46 +2395,46 @@ mod tests {
             "name"
         );
 
-        let sensitive = find_all(text, "name", true);
+        let sensitive = find::find_all(text, "name", true);
         assert_eq!(sensitive.len(), 1, "区分大小写只命中一处");
         assert_eq!(
             &text[sensitive[0].start_byte..sensitive[0].end_byte],
             "name"
         );
 
-        assert!(find_all(text, "missing", true).is_empty());
-        assert!(find_all(text, "", true).is_empty(), "空查询不应命中");
+        assert!(find::find_all(text, "missing", true).is_empty());
+        assert!(find::find_all(text, "", true).is_empty(), "空查询不应命中");
     }
 
     #[test]
     fn find_all_reports_char_indices_and_skips_overlaps() {
         let text = "配置 = 1\n键 = 2\n";
 
-        let matches = find_all(text, "键", true);
+        let matches = find::find_all(text, "键", true);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].start_byte, 11, "字节偏移");
         assert_eq!(matches[0].start_char, 7, "字符下标（供编辑器选区使用）");
 
-        let overlaps = find_all("aaa", "aa", true);
+        let overlaps = find::find_all("aaa", "aa", true);
         assert_eq!(overlaps.len(), 1, "命中之间不重叠");
     }
 
     #[test]
     fn captures_find_shortcut_only_in_editor_context() {
         assert!(
-            should_capture_find_shortcut(true, false, true),
+            find::should_capture_find_shortcut(true, false, true),
             "编辑器聚焦时接管"
         );
         assert!(
-            should_capture_find_shortcut(false, true, true),
+            find::should_capture_find_shortcut(false, true, true),
             "查找栏已打开时接管"
         );
         assert!(
-            should_capture_find_shortcut(false, false, false),
+            find::should_capture_find_shortcut(false, false, false),
             "焦点不在任何输入框（例如刚点过文件列表）时也接管"
         );
         assert!(
-            !should_capture_find_shortcut(false, false, true),
+            !find::should_capture_find_shortcut(false, false, true),
             "焦点在其它输入框（全局搜索框、别的插件）时留给全局搜索"
         );
     }
@@ -3012,10 +2531,13 @@ mod tests {
         });
 
         assert!(
-            state.find.visible,
+            state.find.is_visible(),
             "上一帧编辑器有焦点时 Ctrl+F 必须打开查找栏（即使本帧焦点已被搜索框抢走）"
         );
-        assert!(!state.find.focus_requested, "渲染查找栏时应消费掉焦点请求");
+        assert!(
+            !state.find.focus_requested(),
+            "渲染查找栏时应消费掉焦点请求"
+        );
 
         let _ = fs::remove_file(&path);
     }
@@ -3067,7 +2589,7 @@ mod tests {
             .expect("新增条目失败");
         state.reload_data(&conn);
         state.open_file(&conn, id, &path, "find-keys.toml".to_string());
-        state.find.query = "key".to_string();
+        state.find.set_query("key");
 
         // 让编辑器先持焦，再用 Ctrl+F 打开查找栏（查找框会请求焦点）
         render_frame(&ctx, &mut state, &conn);
@@ -3080,7 +2602,7 @@ mod tests {
             &conn,
             key_event(egui::Key::F, egui::Modifiers::CTRL),
         );
-        assert!(state.find.visible, "Ctrl+F 应打开查找栏");
+        assert!(state.find.is_visible(), "Ctrl+F 应打开查找栏");
 
         // 回车 = 下一个：连续按三次必须依次命中 1/2/3（焦点留在查找框，否则后续按键会失效）
         for expected in 1..=3 {
@@ -3306,7 +2828,7 @@ mod tests {
     fn find_all_recurses_char_indices_across_many_matches() {
         // 中等规模输入：断言递推得到的字符下标正确（不依赖时间断言，避免 CI 抖动）
         let text = "key = 1\n".repeat(2_000);
-        let matches = find_all(&text, "key", true);
+        let matches = find::find_all(&text, "key", true);
         assert_eq!(matches.len(), 2_000);
         assert_eq!(matches[1].start_byte, 8);
         assert_eq!(matches[1].start_char, 8);
@@ -3314,7 +2836,7 @@ mod tests {
 
         // 中文混排：字节与字符下标必须同步递推
         let mixed = "配置 = 1\n".repeat(100);
-        let matches = find_all(&mixed, "配置", true);
+        let matches = find::find_all(&mixed, "配置", true);
         assert_eq!(matches.len(), 100);
         assert_eq!(matches[1].start_byte, 11);
         assert_eq!(matches[1].start_char, 7);
@@ -3334,13 +2856,13 @@ mod tests {
         state.reload_data(&conn);
         state.open_file(&conn, id, &path, "find-close.toml".to_string());
 
-        state.find.visible = true;
-        state.find.query = "key".to_string();
+        state.find.open();
+        state.find.set_query("key");
         state.find_in_active(true);
 
         let dark_mode = ctx.style().visuals.dark_mode;
-        let current_fill = find_highlight_fill(dark_mode);
-        let other_fill = find_other_fill(dark_mode);
+        let current_fill = highlight_fill(dark_mode);
+        let other_fill = other_fill(dark_mode);
         let count_highlights = |output: &egui::FullOutput| {
             output
                 .shapes
@@ -3357,8 +2879,8 @@ mod tests {
 
         // 关栏后：命中清空、编辑文本、再次渲染都不应出现高亮（否则会残留在错误位置）
         state.apply_actions(vec![super::Action::ToggleFind], &conn);
-        assert!(!state.find.visible);
-        assert!(state.find.matches.is_empty(), "关栏应清空命中列表");
+        assert!(!state.find.is_visible());
+        assert!(state.find.matches().is_empty(), "关栏应清空命中列表");
         state.tabs[0].text.push('x');
 
         let output = render_frame_output(&ctx, &mut state, &conn);
@@ -3369,23 +2891,27 @@ mod tests {
 
     #[test]
     fn replaces_all_matches_without_overlap() {
-        let (text, count) = replace_all("aaa", "aa", "b", true);
+        let (text, count) = find::replace_all("aaa", "aa", "b", true);
         assert_eq!((text.as_str(), count), ("ba", 1), "替换不重叠");
 
-        let (text, count) = replace_all("Key = 1\nkey = 2\n", "key", "param", false);
+        let (text, count) = find::replace_all("Key = 1\nkey = 2\n", "key", "param", false);
         assert_eq!(text, "param = 1\nparam = 2\n");
         assert_eq!(count, 2);
 
-        let (text, count) = replace_all("nothing", "zz", "x", false);
+        let (text, count) = find::replace_all("nothing", "zz", "x", false);
         assert_eq!((text.as_str(), count), ("nothing", 0));
     }
 
     #[test]
     fn counts_lines_for_match_position() {
-        assert_eq!(line_number("a\nb\nc", 0), 1);
-        assert_eq!(line_number("a\nb\nc", 2), 2);
-        assert_eq!(line_number("a\nb\nc", 4), 3);
-        assert_eq!(line_number("a\nb\nc", 999), 3, "越界偏移按文本末尾计算");
+        assert_eq!(find::line_number("a\nb\nc", 0), 1);
+        assert_eq!(find::line_number("a\nb\nc", 2), 2);
+        assert_eq!(find::line_number("a\nb\nc", 4), 3);
+        assert_eq!(
+            find::line_number("a\nb\nc", 999),
+            3,
+            "越界偏移按文本末尾计算"
+        );
     }
 
     #[test]
@@ -3402,15 +2928,15 @@ mod tests {
         state.reload_data(&conn);
         state.open_file(&conn, id, &path, "find-flow.toml".to_string());
 
-        state.find.visible = true;
-        state.find.query = "key".to_string();
+        state.find.open();
+        state.find.set_query("key");
 
         state.find_in_active(true);
-        let first = state.find.current.expect("应命中第一处");
+        let first = state.find.current().expect("应命中第一处");
         assert_eq!(first.start_byte, 0);
-        assert_eq!(state.find.matches.len(), 2, "应统计出全部匹配");
+        assert_eq!(state.find.matches().len(), 2, "应统计出全部匹配");
         assert_eq!(state.find.ordinal(), Some(1), "当前为第 1 处");
-        assert!(state.find.message.contains("第 1 行"));
+        assert!(state.find.message().contains("第 1 行"));
 
         // 再按"下一个"应移动到第 2 处，再按一次环绕回第 1 处
         state.find_in_active(true);
@@ -3420,7 +2946,7 @@ mod tests {
 
         render_frame(&ctx, &mut state, &conn);
         assert!(
-            state.find.pending_selection.is_none(),
+            state.find.pending_selection().is_none(),
             "渲染后查找选区应已应用到编辑器"
         );
 
@@ -3441,8 +2967,8 @@ mod tests {
         // 非当前匹配用淡色铺底、当前匹配用浓色 + 描边，两种颜色都要出现
         let output = render_frame_output(&ctx, &mut state, &conn);
         let dark_mode = ctx.style().visuals.dark_mode;
-        let current_fill = find_highlight_fill(dark_mode);
-        let other_fill = find_other_fill(dark_mode);
+        let current_fill = highlight_fill(dark_mode);
+        let other_fill = other_fill(dark_mode);
         let count_fill = |wanted: egui::Color32| {
             output
                 .shapes
@@ -3455,25 +2981,62 @@ mod tests {
         assert_eq!(count_fill(current_fill), 1, "当前匹配应有一个浓色高亮");
         assert_eq!(
             count_fill(other_fill),
-            state.find.matches.len().min(super::MAX_HIGHLIGHTED_MATCHES) - 1,
+            state
+                .find
+                .matches()
+                .len()
+                .min(crate::utils::find::MAX_HIGHLIGHTED_MATCHES)
+                - 1,
             "其余匹配应用淡色高亮区分"
         );
 
+        // 高亮必须与正文严格对齐：当前命中位于文件开头，矩形左上角应与文本 galley 原点重合。
+        // 当前命中会向外扩展 1px 画描边，因此比较时补偿这 1px；
+        // 若把 TextEdit 内框再叠加一次 margin，这里会分别偏 4px / 2px。
+        let text_pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("key = 1") => Some(text.pos),
+                _ => None,
+            })
+            .expect("应绘制正文");
+        let highlight_rect = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == current_fill => Some(rect.rect),
+                _ => None,
+            })
+            .expect("应绘制当前命中高亮");
+        assert!(
+            (highlight_rect.min.x - (text_pos.x - 1.0)).abs() <= 0.5,
+            "高亮横向应与正文对齐：高亮 x={}, 正文 x={}",
+            highlight_rect.min.x,
+            text_pos.x
+        );
+        assert!(
+            (highlight_rect.min.y - (text_pos.y - 1.0)).abs() <= 0.5,
+            "高亮纵向应与正文对齐：高亮 y={}, 正文 y={}",
+            highlight_rect.min.y,
+            text_pos.y
+        );
+
         // 替换当前匹配后应自动跳到下一处
-        state.find.replace = "param".to_string();
+        state.find.set_replace("param");
         state.replace_in_active();
         state.find_in_active(true);
         assert!(state.tabs[0].dirty, "替换后应标记未保存");
-        let second = state.find.current.expect("应命中下一处");
+        let second = state.find.current().expect("应命中下一处");
         assert_eq!(
             &state.tabs[0].text[second.start_byte..second.end_byte],
             "key"
         );
-        assert_eq!(state.find.matches.len(), 1, "替换后命中列表应重算");
+        assert_eq!(state.find.matches().len(), 1, "替换后命中列表应重算");
 
         state.replace_all_in_active();
         assert_eq!(state.tabs[0].text, "param = 1\nother = 2\nparam = 3\n");
-        assert!(state.find.message.contains("1 处"));
+        assert!(state.find.message().contains("1 处"));
 
         let _ = fs::remove_file(&path);
     }
@@ -3494,13 +3057,13 @@ mod tests {
         state.open_file(&conn, id, &path, "huge-replace.toml".to_string());
         assert!(state.tabs[0].read_only);
 
-        state.find.query = "a".to_string();
-        state.find.replace = "b".to_string();
+        state.find.set_query("a");
+        state.find.set_replace("b");
         state.replace_all_in_active();
 
         assert_eq!(state.tabs[0].text.len(), limit, "只读标签内容不应被替换");
         assert!(!state.tabs[0].dirty, "只读标签不应被标记未保存");
-        assert!(state.find.message.contains("只读"));
+        assert!(state.find.message().contains("只读"));
 
         let _ = fs::remove_file(&path);
     }
@@ -3518,8 +3081,8 @@ mod tests {
         state.reload_data(&conn);
         state.open_file(&conn, id, &path, "cn-replace.toml".to_string());
 
-        state.find.query = "键".to_string();
-        state.find.replace = "参数".to_string();
+        state.find.set_query("键");
+        state.find.set_replace("参数");
 
         state.find_in_active(true);
         state.replace_in_active();
@@ -3530,7 +3093,7 @@ mod tests {
         state.replace_in_active();
         assert_eq!(state.tabs[0].text, "参数 = 1\n参数 = 2\n");
         assert!(state.tabs[0].dirty);
-        assert!(state.find.message.contains("已替换"));
+        assert!(state.find.message().contains("已替换"));
 
         let _ = fs::remove_file(&path);
     }

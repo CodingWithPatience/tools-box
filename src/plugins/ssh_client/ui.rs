@@ -12,7 +12,31 @@ use super::models::{
 };
 use super::sftp::{self, SftpClient};
 use super::store::SshStore;
-use super::terminal::TerminalEmulator;
+use super::terminal::{TerminalEmulator, TerminalSearchSnapshot};
+use crate::utils::find::{self, FindBarConfig, FindState};
+
+/// 终端输出查找状态
+struct TerminalSearchState {
+    /// 查找栏状态与命中缓存
+    find: FindState,
+    /// 当前终端内容的快照（历史 + 屏幕）
+    snapshot: TerminalSearchSnapshot,
+    /// 终端内容或尺寸发生变化，需要重建快照
+    content_dirty: bool,
+    /// 上次重建快照的时间（终端持续输出时限流，避免每帧全量扫描）
+    last_rebuild: Option<std::time::Instant>,
+}
+
+impl Default for TerminalSearchState {
+    fn default() -> Self {
+        Self {
+            find: FindState::new(),
+            snapshot: TerminalSearchSnapshot::default(),
+            content_dirty: true,
+            last_rebuild: None,
+        }
+    }
+}
 
 /// 终端内容与底部状态栏之间的安全间距
 const TERMINAL_BOTTOM_PADDING: f32 = 6.0;
@@ -347,6 +371,8 @@ pub struct SshClientUi {
     tabs: Vec<SessionTab>,
     /// 当前活动标签索引
     active_tab_index: Option<usize>,
+    /// 终端输出查找状态
+    terminal_search: TerminalSearchState,
 }
 
 impl SshClientUi {
@@ -363,6 +389,7 @@ impl SshClientUi {
             last_load_error: String::new(),
             tabs: Vec::new(),
             active_tab_index: None,
+            terminal_search: TerminalSearchState::default(),
         }
     }
 
@@ -379,6 +406,228 @@ impl SshClientUi {
     /// 获取当前活动标签的可变引用
     fn current_tab_mut(&mut self) -> Option<&mut SessionTab> {
         self.active_tab_index.and_then(|idx| self.tabs.get_mut(idx))
+    }
+
+    /// 标记终端搜索快照失效（内容或尺寸变化后调用）
+    fn invalidate_terminal_search(&mut self) {
+        self.terminal_search.content_dirty = true;
+    }
+
+    /// 显式失效并请求立即重建快照（打开搜索、切换标签、尺寸变化）
+    ///
+    /// 与持续输出不同，这些场景必须立刻重建，否则用户会按旧快照滚动或看到旧计数。
+    fn reset_terminal_search(&mut self) {
+        self.terminal_search.content_dirty = true;
+        self.terminal_search.last_rebuild = None;
+    }
+
+    /// 切换活动会话标签并让终端搜索状态跟随
+    ///
+    /// 所有切换入口（Ctrl+Tab、顶部标签栏点击、返回列表后重新进入、新建连接）都必须走这里，
+    /// 否则旧标签的搜索快照会继续映射到新终端上。
+    fn set_active_tab(&mut self, index: Option<usize>) {
+        if self.active_tab_index == index {
+            return;
+        }
+
+        self.active_tab_index = index;
+        self.reset_terminal_search();
+        self.terminal_search.find.clear_current();
+        if index.is_none() {
+            self.terminal_search.find.close();
+        }
+    }
+
+    /// 处理终端搜索快捷键：Ctrl+F 打开、Esc 关闭
+    ///
+    /// 终端平时会把按键转发给远端，因此必须在 `process_terminal_input` 之前消费；
+    /// 查找栏打开后不再转发任何按键，避免输入被终端吞掉。
+    fn handle_terminal_search_shortcut(&mut self, ctx: &egui::Context) {
+        let terminal_visible = self.current_tab().is_some_and(|tab| {
+            tab.active_tab == SessionViewTab::Terminal && tab.terminal.is_some()
+        });
+        if !terminal_visible {
+            if self.terminal_search.find.is_visible() {
+                self.terminal_search.find.close();
+            }
+            return;
+        }
+
+        if self.terminal_search.find.is_visible()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.terminal_search.find.close();
+            return;
+        }
+
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            self.terminal_search.find.open();
+            self.reset_terminal_search();
+            log::info!("SSH 终端：Ctrl+F 打开终端输出搜索");
+        }
+    }
+
+    /// 按需重建终端搜索快照并刷新命中列表
+    ///
+    /// 终端持续输出时每帧全量扫描代价较高，快照重建按 200ms 限流；
+    /// 命中列表仍按当前快照即时更新。
+    fn refresh_terminal_search(&mut self) {
+        if !self.terminal_search.find.is_visible() {
+            return;
+        }
+
+        let now = std::time::Instant::now();
+        let rebuild_due = self
+            .terminal_search
+            .last_rebuild
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(200));
+        let needs_snapshot =
+            self.terminal_search.content_dirty || self.terminal_search.snapshot.is_empty();
+        if needs_snapshot && rebuild_due {
+            let snapshot = self
+                .current_tab_mut()
+                .and_then(|tab| tab.terminal.as_mut())
+                .map(TerminalEmulator::search_snapshot);
+            if let Some(snapshot) = snapshot {
+                self.terminal_search.snapshot = snapshot;
+                self.terminal_search.find.clear_current();
+                self.terminal_search.find.invalidate_matches();
+            }
+            self.terminal_search.content_dirty = false;
+            self.terminal_search.last_rebuild = Some(now);
+        }
+
+        self.terminal_search
+            .find
+            .ensure_matches(&self.terminal_search.snapshot.text);
+    }
+
+    /// 在终端输出中查找下一个 / 上一个匹配，并滚动到可见位置
+    fn terminal_search_step(&mut self, forward: bool) {
+        if !self.terminal_search.find.is_visible() {
+            return;
+        }
+
+        // 输出增长/尺寸变化后快照可能还在等待限流重建；跳转必须基于最新内容，
+        // 否则会按旧快照计算滚动位置。
+        if self.terminal_search.content_dirty {
+            self.reset_terminal_search();
+            self.refresh_terminal_search();
+        }
+
+        let text = &self.terminal_search.snapshot.text;
+        let Some(found) = self.terminal_search.find.step(text, forward) else {
+            return;
+        };
+        let Some(hit) = self.terminal_search.snapshot.locate(found) else {
+            self.terminal_search
+                .find
+                .set_message("命中跨越换行，已跳过");
+            return;
+        };
+
+        let Some(index) = self.active_tab_index else {
+            return;
+        };
+        let snapshot = &self.terminal_search.snapshot;
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(terminal) = tab.terminal.as_mut() else {
+            return;
+        };
+        let target = snapshot.scrollback_to_reveal(hit.row, terminal.scrollback());
+        terminal.set_scrollback(target);
+        tab.terminal_selection = None;
+    }
+
+    /// 当前可见的终端搜索命中（屏幕行、起止列、是否为当前项）
+    fn terminal_search_visible_hits(&self) -> Vec<(u16, u16, u16, bool)> {
+        if !self.terminal_search.find.is_visible()
+            || self.terminal_search.content_dirty
+            || self.terminal_search.snapshot.is_empty()
+        {
+            return Vec::new();
+        }
+
+        let Some(terminal) = self.current_tab().and_then(|tab| tab.terminal.as_ref()) else {
+            return Vec::new();
+        };
+        let scrollback = terminal.scrollback();
+        let current = self
+            .terminal_search
+            .find
+            .current()
+            .and_then(|range| self.terminal_search.snapshot.locate(range));
+        let current_range = self.terminal_search.find.current();
+        let matches = self.terminal_search.find.matches();
+
+        // 先按当前滚动窗口过滤可见行，再在可见行内二分定位匹配：
+        // 这样命中数超过 1000 时也不会漏掉视口内的命中（旧实现先 take 前 1000 条再过滤）。
+        let reserve_current = if current.is_some() { 1 } else { 0 };
+        let limit = find::MAX_HIGHLIGHTED_MATCHES.saturating_sub(reserve_current);
+        let mut hits = Vec::new();
+        for row in self.terminal_search.snapshot.visible_rows(scrollback) {
+            let Some(line_range) = self.terminal_search.snapshot.line_byte_range(row) else {
+                continue;
+            };
+            let start_index = matches.partition_point(|found| found.start_byte < line_range.start);
+            for found in &matches[start_index..] {
+                if found.start_byte >= line_range.end {
+                    break;
+                }
+                if Some(*found) == current_range {
+                    continue;
+                }
+                let Some(hit) = self.terminal_search.snapshot.locate(*found) else {
+                    continue;
+                };
+                let Some(display_row) = self
+                    .terminal_search
+                    .snapshot
+                    .visible_row(hit.row, scrollback)
+                else {
+                    continue;
+                };
+                hits.push((display_row, hit.start_col, hit.end_col, false));
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+
+        // 当前命中始终单独绘制，避免被可见命中上限截掉
+        if let Some(hit) = current
+            && let Some(display_row) = self
+                .terminal_search
+                .snapshot
+                .visible_row(hit.row, scrollback)
+        {
+            hits.push((display_row, hit.start_col, hit.end_col, true));
+        }
+
+        hits
+    }
+
+    /// 渲染终端输出查找栏
+    fn render_terminal_search_bar(&mut self, ui: &mut egui::Ui) {
+        self.refresh_terminal_search();
+
+        let config = FindBarConfig::new("ssh_terminal_find");
+        let response = find::show_find_bar(ui, &mut self.terminal_search.find, &config, |_| false);
+
+        if response.previous {
+            self.terminal_search_step(false);
+        }
+        if response.next {
+            self.terminal_search_step(true);
+        }
+        if response.close {
+            self.terminal_search.find.close();
+        }
     }
 
     /// 复制终端选区；没有选区时复制当前可见内容
@@ -467,7 +716,7 @@ impl SshClientUi {
         };
 
         if next != current {
-            self.active_tab_index = Some(next);
+            self.set_active_tab(Some(next));
             if let Some(tab) = self.tabs.get(next) {
                 log::info!("SSH 会话标签已切换到: {}", tab.name);
             }
@@ -481,6 +730,9 @@ impl SshClientUi {
             self.tabs[index].disconnect_all();
             // 移除标签
             self.tabs.remove(index);
+            // 标签变化后终端搜索快照失效
+            self.terminal_search.find.close();
+            self.invalidate_terminal_search();
             // 调整活动标签索引
             if self.tabs.is_empty() {
                 self.active_tab_index = None;
@@ -702,6 +954,8 @@ impl SshClientUi {
         if self.is_terminal_view() {
             // 会话标签切换快捷键需在终端输入处理之前消费，避免 Tab 被发送到远程
             self.handle_tab_switch_shortcut(ui.ctx());
+            // Ctrl+F / Esc 也必须抢在终端输入之前处理
+            self.handle_terminal_search_shortcut(ui.ctx());
 
             // 获取全局字体大小
             let global_font_size = ui
@@ -717,8 +971,13 @@ impl SshClientUi {
                 .map(|t| t.active_tab == SessionViewTab::Terminal)
                 .unwrap_or(false);
 
+            // 查找栏打开时焦点属于查找输入框，键盘输入不能再转发给远端；
+            // 滚轮仍可滚动终端历史，高亮会随窗口重新映射。
             if active_tab_is_terminal {
-                let had_input = if let Some(tab) = self.current_tab() {
+                let search_visible = self.terminal_search.find.is_visible();
+                let had_input = if search_visible {
+                    false
+                } else if let Some(tab) = self.current_tab() {
                     if let Some(tx) = &tab.input_tx {
                         let tx_clone = tx.clone();
                         self.process_terminal_input(&tx_clone, ui.ctx())
@@ -793,6 +1052,8 @@ impl SshClientUi {
 
     fn poll_ssh_output(&mut self) {
         // 轮询所有标签的 SSH 输出
+        let mut terminal_data_received = false;
+        let mut terminal_disconnected = false;
         for tab in &mut self.tabs {
             let has_rx = tab.output_rx.is_some();
             if !has_rx {
@@ -812,6 +1073,7 @@ impl SshClientUi {
                         }
                         if !data.is_empty() {
                             tab.terminal_selection = None;
+                            terminal_data_received = true;
                         }
                     }
                     Ok(SshOutput::Connected) => {
@@ -845,7 +1107,18 @@ impl SshClientUi {
             // 在循环外处理断开连接
             if disconnect_reason.is_some() || error_msg.is_some() {
                 tab.disconnect_terminal();
+                terminal_disconnected = true;
             }
+        }
+
+        if terminal_data_received {
+            self.invalidate_terminal_search();
+            // 历史行会随输出推移，旧命中位置不再可靠
+            self.terminal_search.find.clear_current();
+        }
+        if terminal_disconnected {
+            self.terminal_search.find.close();
+            self.terminal_search.content_dirty = true;
         }
     }
 
@@ -1047,13 +1320,13 @@ impl SshClientUi {
 
         // 处理返回操作
         if go_back {
-            self.active_tab_index = None;
+            self.set_active_tab(None);
             return;
         }
 
         // 处理标签切换
         if let Some(idx) = tab_to_activate {
-            self.active_tab_index = Some(idx);
+            self.set_active_tab(Some(idx));
         }
 
         // 处理标签关闭
@@ -1073,7 +1346,7 @@ impl SshClientUi {
 
         // 确保活动标签索引有效
         if active_idx >= self.tabs.len() {
-            self.active_tab_index = None;
+            self.set_active_tab(None);
             return;
         }
 
@@ -1095,6 +1368,7 @@ impl SshClientUi {
         let mut disconnect_terminal = false;
         let mut reconnect_terminal = false;
         let mut disconnect_sftp = false;
+        let mut open_terminal_search = false;
 
         ui.horizontal(|ui| {
             if let Some((ref name, ref username, ref host, port)) = session_info {
@@ -1140,7 +1414,27 @@ impl SshClientUi {
                     disconnect_sftp = true;
                 }
             }
+
+            // 终端输出搜索（仅终端子页可用）
+            let terminal_sub_tab = self
+                .tabs
+                .get(active_idx)
+                .is_some_and(|tab| tab.active_tab == SessionViewTab::Terminal);
+            if terminal_sub_tab
+                && has_terminal
+                && ui
+                    .button("🔍 查找")
+                    .on_hover_text("搜索终端输出（Ctrl+F / Esc 关闭）")
+                    .clicked()
+            {
+                open_terminal_search = true;
+            }
         });
+
+        if open_terminal_search {
+            self.terminal_search.find.open();
+            self.reset_terminal_search();
+        }
 
         // 在闭包外处理断开操作
         if disconnect_terminal {
@@ -1188,6 +1482,8 @@ impl SshClientUi {
                 .clicked()
             {
                 self.tabs[active_idx].active_tab = active_sub_tab;
+                // SFTP 页没有终端文本，终端搜索随之收起
+                self.terminal_search.find.close();
                 self.init_sftp_connection();
                 if self.tabs[active_idx].local_files.is_empty() {
                     self.refresh_local_files();
@@ -1211,6 +1507,27 @@ impl SshClientUi {
     fn render_terminal_content(&mut self, ui: &mut egui::Ui) {
         let mut copy_terminal = false;
         let mut paste_terminal = false;
+
+        // 查找栏以浮层显示在终端左上角：不占用终端布局高度，避免打开搜索时
+        // 改变终端行数并触发远端 PTY 重排。
+        if self.terminal_search.find.is_visible() {
+            let has_terminal = self.current_tab().is_some_and(|tab| tab.terminal.is_some());
+            if has_terminal {
+                let anchor = ui.available_rect_before_wrap();
+                egui::Area::new(egui::Id::new("ssh_terminal_search"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(anchor.left_top())
+                    .show(ui.ctx(), |area_ui| {
+                        egui::Frame::popup(area_ui.style()).show(area_ui, |ui| {
+                            ui.set_max_width(anchor.width());
+                            self.render_terminal_search_bar(ui);
+                        });
+                    });
+            } else {
+                self.terminal_search.find.close();
+            }
+        }
+
         let Some(tab) = self.current_tab() else {
             ui.centered_and_justified(|ui| {
                 ui.label("没有活动的会话标签");
@@ -1255,16 +1572,26 @@ impl SshClientUi {
         let Some(tab) = self.current_tab_mut() else {
             return;
         };
+        let mut terminal_resized = false;
         if let Some(term) = &mut tab.terminal {
             let (cur_cols, cur_rows) = term.size();
             if new_cols != cur_cols || new_rows != cur_rows {
                 term.resize(new_cols, new_rows);
                 tab.terminal_selection = None;
+                terminal_resized = true;
                 if let Some(tx) = &tab.input_tx {
                     let _ = tx.send(SshInput::Resize(new_cols, new_rows));
                 }
             }
         }
+        if terminal_resized {
+            // 行数与折行位置都变了，搜索快照与当前命中位置作废，下一帧立即重建
+            self.reset_terminal_search();
+            self.terminal_search.find.clear_current();
+        }
+
+        // 查找命中按当前滚动窗口折算为屏幕行（尺寸刚变化时快照已失效，先不绘制）
+        let search_hits = self.terminal_search_visible_hits();
 
         // 渲染终端内容（不使用 ScrollArea，直接用滚轮控制终端滚动）
         let bg_color = if is_dark_mode {
@@ -1354,6 +1681,44 @@ impl SshClientUi {
                     new_cols,
                     term.char_width_at(end),
                 );
+            }
+
+            // 查找命中：与选区共用同一套行列度量，先铺普通命中再画当前项
+            if !search_hits.is_empty() {
+                let rects: Vec<(egui::Rect, bool)> = ui.fonts(|fonts| {
+                    search_hits
+                        .iter()
+                        .map(|(row, start_col, end_col, is_current)| {
+                            let (start_x, end_x) =
+                                layout.column_span(term, fonts, *row, *start_col, *end_col);
+                            let min = egui::pos2(
+                                text_rect.left() + start_x,
+                                text_rect.top() + f32::from(*row) * line_height,
+                            );
+                            let max =
+                                egui::pos2(text_rect.left() + end_x, min.y + layout.line_height);
+                            (egui::Rect::from_min_max(min, max), *is_current)
+                        })
+                        .collect()
+                });
+
+                let painter = ui.painter().with_clip_rect(terminal_canvas_rect);
+                let other_color = find::other_fill(is_dark_mode);
+                let current_color = find::highlight_fill(is_dark_mode);
+                let stroke_color = find::highlight_stroke(is_dark_mode);
+                for (rect, is_current) in rects {
+                    if is_current {
+                        painter.rect(
+                            rect.expand(1.0),
+                            egui::CornerRadius::same(2),
+                            current_color,
+                            egui::Stroke::new(1.0, stroke_color),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else {
+                        painter.rect_filled(rect, egui::CornerRadius::same(2), other_color);
+                    }
+                }
             }
 
             // 右侧滚动条：拖动可快速定位历史内容
@@ -2284,7 +2649,7 @@ impl SshClientUi {
             if !self.tabs.is_empty() {
                 if ui.button("🖥 会话").clicked() {
                     // 进入最近的会话（最后一个标签）
-                    self.active_tab_index = Some(self.tabs.len() - 1);
+                    self.set_active_tab(Some(self.tabs.len() - 1));
                 }
             }
         });
@@ -2457,7 +2822,7 @@ impl SshClientUi {
 
                         // 添加标签并设置为活动标签
                         self.tabs.push(new_tab);
-                        self.active_tab_index = Some(self.tabs.len() - 1);
+                        self.set_active_tab(Some(self.tabs.len() - 1));
 
                         log::info!("SSH 连接已发起: {}@{}", username, host);
                     }
@@ -2467,7 +2832,7 @@ impl SshClientUi {
 
                         // 添加标签并设置为活动标签（显示错误状态）
                         self.tabs.push(new_tab);
-                        self.active_tab_index = Some(self.tabs.len() - 1);
+                        self.set_active_tab(Some(self.tabs.len() - 1));
 
                         log::error!("SSH 连接失败: {}", e);
                     }
@@ -3432,6 +3797,184 @@ mod tests {
             sent.push(bytes);
         }
         sent
+    }
+
+    #[test]
+    fn terminal_search_shortcut_opens_and_escape_closes() {
+        let mut ssh_ui = SshClientUi::new();
+        let mut tab = SessionTab::new(1, "测试".to_string());
+        tab.terminal = Some(TerminalEmulator::new(20, 5, 14.0));
+        ssh_ui.tabs.push(tab);
+        ssh_ui.active_tab_index = Some(0);
+        let ctx = egui::Context::default();
+
+        let open_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+            ..Default::default()
+        };
+        let _ = ctx.run(open_input, |ctx| {
+            ssh_ui.handle_terminal_search_shortcut(ctx);
+        });
+        assert!(
+            ssh_ui.terminal_search.find.is_visible(),
+            "Ctrl+F 应打开终端输出搜索"
+        );
+        assert!(
+            ssh_ui.terminal_search.content_dirty,
+            "打开搜索后应请求重建终端快照"
+        );
+
+        let close_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let _ = ctx.run(close_input, |ctx| {
+            ssh_ui.handle_terminal_search_shortcut(ctx);
+        });
+        assert!(
+            !ssh_ui.terminal_search.find.is_visible(),
+            "Esc 应关闭终端输出搜索"
+        );
+    }
+
+    #[test]
+    fn terminal_search_highlights_visible_matches_beyond_thousand() {
+        let mut ssh_ui = SshClientUi::new();
+        let mut tab = SessionTab::new(1, "测试".to_string());
+        let mut terminal = TerminalEmulator::new(20, 3, 14.0);
+        for _ in 0..2_000 {
+            terminal.process(b"match\r\n");
+        }
+        tab.terminal = Some(terminal);
+        ssh_ui.tabs.push(tab);
+        ssh_ui.active_tab_index = Some(0);
+
+        ssh_ui.terminal_search.find.open();
+        ssh_ui.terminal_search.find.set_query("match");
+        ssh_ui.refresh_terminal_search();
+        assert_eq!(ssh_ui.terminal_search.find.matches().len(), 2_000);
+
+        // 视图在最新输出处：前 1000 条匹配都在更早的历史里，高亮必须先按可见行过滤
+        let hits = ssh_ui.terminal_search_visible_hits();
+        assert!(
+            !hits.is_empty(),
+            "当前视口的命中不应被前 1000 条历史命中截掉"
+        );
+    }
+
+    #[test]
+    fn switching_active_tab_invalidates_terminal_search_snapshot() {
+        let mut ssh_ui = SshClientUi::new();
+        for (index, text) in [(1, "first"), (2, "second")] {
+            let mut tab = SessionTab::new(index, format!("测试{index}"));
+            let mut terminal = TerminalEmulator::new(20, 5, 14.0);
+            terminal.process(text.as_bytes());
+            tab.terminal = Some(terminal);
+            ssh_ui.tabs.push(tab);
+        }
+        ssh_ui.active_tab_index = Some(0);
+        ssh_ui.terminal_search.find.open();
+        ssh_ui.terminal_search.find.set_query("first");
+        ssh_ui.refresh_terminal_search();
+        assert!(ssh_ui.terminal_search.snapshot.text.contains("first"));
+
+        ssh_ui.set_active_tab(Some(1));
+        assert!(
+            ssh_ui.terminal_search.content_dirty,
+            "切换标签后必须标记快照失效"
+        );
+        assert!(
+            ssh_ui.terminal_search.find.current().is_none(),
+            "切换标签后旧命中应清除"
+        );
+
+        ssh_ui.refresh_terminal_search();
+        assert!(
+            ssh_ui.terminal_search.snapshot.text.contains("second"),
+            "重建后的快照应来自新标签"
+        );
+    }
+
+    #[test]
+    fn terminal_search_renders_without_panic() {
+        let ctx = egui::Context::default();
+        let mut ssh_ui = SshClientUi::new();
+        let mut tab = SessionTab::new(1, "测试".to_string());
+        let mut terminal = TerminalEmulator::new(20, 5, 14.0);
+        for index in 0..10 {
+            terminal.process(format!("line-{index}\r\n").as_bytes());
+        }
+        tab.terminal = Some(terminal);
+        ssh_ui.tabs.push(tab);
+        ssh_ui.active_tab_index = Some(0);
+        ssh_ui.terminal_search.find.open();
+        ssh_ui.terminal_search.find.set_query("line-0");
+        ssh_ui.refresh_terminal_search();
+        ssh_ui.terminal_search_step(true);
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ssh_ui.render_terminal_content(ui);
+                });
+            },
+        );
+
+        assert!(
+            ssh_ui.terminal_search.find.is_visible(),
+            "渲染不应关闭查找栏"
+        );
+    }
+
+    #[test]
+    fn terminal_search_jumps_to_history_match() {
+        let mut ssh_ui = SshClientUi::new();
+        let mut tab = SessionTab::new(1, "测试".to_string());
+        let mut terminal = TerminalEmulator::new(12, 3, 14.0);
+        for index in 0..10 {
+            terminal.process(format!("L{index}\r\n").as_bytes());
+        }
+        tab.terminal = Some(terminal);
+        ssh_ui.tabs.push(tab);
+        ssh_ui.active_tab_index = Some(0);
+
+        ssh_ui.terminal_search.find.open();
+        ssh_ui.terminal_search.find.set_query("L0");
+        ssh_ui.refresh_terminal_search();
+        ssh_ui.terminal_search_step(true);
+
+        let Some(current) = ssh_ui.terminal_search.find.current() else {
+            panic!("应命中最早的历史行");
+        };
+        let hit = ssh_ui
+            .terminal_search
+            .snapshot
+            .locate(current)
+            .expect("命中应能映射到终端行列");
+        assert_eq!(hit.row, 0);
+
+        let tab = ssh_ui.current_tab().expect("测试标签应存在");
+        let terminal = tab.terminal.as_ref().expect("终端应存在");
+        assert!(
+            terminal.visible_text().contains("L0"),
+            "查找后应滚动到命中行，实际可见内容={:?}",
+            terminal.visible_text()
+        );
     }
 
     #[test]

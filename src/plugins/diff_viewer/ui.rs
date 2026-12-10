@@ -6,7 +6,28 @@ use egui::{Color32, RichText, text::LayoutJob};
 
 use super::differ;
 use super::models::{DiffHunk, DiffResult, DiffType, SplitLine, TextSegment, ViewMode};
+use crate::utils::find::{self, FindBarConfig, FindState};
 use crate::utils::highlight::SyntaxHighlighter;
+
+/// 查找范围（编辑模式左右两侧）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SearchSide {
+    /// 左侧原始文本
+    #[default]
+    Left,
+    /// 右侧对比文本
+    Right,
+}
+
+impl SearchSide {
+    /// 显示名称
+    fn label(self) -> &'static str {
+        match self {
+            Self::Left => "左侧",
+            Self::Right => "右侧",
+        }
+    }
+}
 
 /// 行号列宽度：字符数 × 等宽数字的实际步进，并保证不小于 `min_width`
 ///
@@ -95,6 +116,18 @@ pub struct DiffViewerUi {
     current_diff_index: Cell<Option<usize>>,
     /// 待跳转到的差异块起始行索引
     pending_navigation_row: Cell<Option<usize>>,
+    /// 查找 / 替换状态
+    search: FindState,
+    /// 当前查找范围
+    search_side: SearchSide,
+    /// 左侧编辑器的持久 Id（查找选区需要写它的光标状态）
+    left_editor_id: Option<egui::Id>,
+    /// 右侧编辑器的持久 Id
+    right_editor_id: Option<egui::Id>,
+    /// 上一帧左侧编辑器是否持有键盘焦点（Ctrl+F 判定必须用它）
+    left_had_focus: bool,
+    /// 上一帧右侧编辑器是否持有键盘焦点
+    right_had_focus: bool,
 }
 
 impl DiffViewerUi {
@@ -123,14 +156,127 @@ impl DiffViewerUi {
             last_unified_offset: Cell::new(0.0),
             current_diff_index: Cell::new(None),
             pending_navigation_row: Cell::new(None),
+            search: FindState::new(),
+            search_side: SearchSide::Left,
+            left_editor_id: None,
+            right_editor_id: None,
+            left_had_focus: false,
+            right_had_focus: false,
         }
     }
 
     pub fn render(&mut self, ui: &mut egui::Ui) {
         match self.view_mode {
             ViewMode::Edit => self.render_edit_mode(ui),
-            ViewMode::Split => self.render_split_view(ui),
-            ViewMode::Unified => self.render_unified_view(ui),
+            ViewMode::Split => {
+                // 查找只在可编辑的编辑模式可用，进入差异视图时收起查找栏
+                if self.search.is_visible() {
+                    self.search.close();
+                }
+                self.render_split_view(ui);
+            }
+            ViewMode::Unified => {
+                if self.search.is_visible() {
+                    self.search.close();
+                }
+                self.render_unified_view(ui);
+            }
+        }
+    }
+
+    // ===================================================================
+    // 查找 / 替换（编辑模式）
+    // ===================================================================
+
+    /// 在当前查找范围中跳转到下一个 / 上一个匹配
+    fn find_step(&mut self, forward: bool) {
+        match self.search_side {
+            SearchSide::Left => {
+                self.search.step(&self.left_text, forward);
+            }
+            SearchSide::Right => {
+                self.search.step(&self.right_text, forward);
+            }
+        }
+    }
+
+    /// 替换当前查找范围的当前匹配
+    fn replace_current(&mut self) {
+        match self.search_side {
+            SearchSide::Left => {
+                self.search.replace_current(&mut self.left_text);
+            }
+            SearchSide::Right => {
+                self.search.replace_current(&mut self.right_text);
+            }
+        }
+        self.clear_cache();
+    }
+
+    /// 替换当前查找范围的全部匹配
+    fn replace_all_matches(&mut self) {
+        match self.search_side {
+            SearchSide::Left => {
+                self.search.replace_all_in(&mut self.left_text);
+            }
+            SearchSide::Right => {
+                self.search.replace_all_in(&mut self.right_text);
+            }
+        }
+        self.clear_cache();
+    }
+
+    /// 渲染查找 / 替换栏
+    fn render_search_bar(&mut self, ui: &mut egui::Ui) {
+        let mut side = self.search_side;
+        let text = match side {
+            SearchSide::Left => &self.left_text,
+            SearchSide::Right => &self.right_text,
+        };
+        self.search.ensure_matches(text);
+
+        let config = FindBarConfig::new("diff_viewer_find").with_replace(true);
+        let response = find::show_find_bar(ui, &mut self.search, &config, |ui| {
+            let mut changed = false;
+            ui.label("范围");
+            if ui
+                .selectable_label(side == SearchSide::Left, SearchSide::Left.label())
+                .clicked()
+            {
+                side = SearchSide::Left;
+                changed = true;
+            }
+            if ui
+                .selectable_label(side == SearchSide::Right, SearchSide::Right.label())
+                .clicked()
+            {
+                side = SearchSide::Right;
+                changed = true;
+            }
+            ui.separator();
+            changed
+        });
+
+        if side != self.search_side {
+            self.search_side = side;
+            self.search.clear_current();
+            self.search.invalidate_matches();
+        }
+
+        if response.previous {
+            self.find_step(false);
+        }
+        if response.next {
+            self.find_step(true);
+        }
+        if response.replace_one {
+            self.replace_current();
+        }
+        if response.replace_all {
+            self.replace_all_matches();
+        }
+        if response.close {
+            self.search.close();
         }
     }
 
@@ -139,8 +285,37 @@ impl DiffViewerUi {
     // ===================================================================
 
     fn render_edit_mode(&mut self, ui: &mut egui::Ui) {
+        // Ctrl+F：与 app 级「聚焦插件搜索框」共用。焦点判定必须用**上一帧**记录的编辑器焦点：
+        // app 的 handle_shortcuts 先执行，本帧焦点可能已被全局搜索框抢走。
+        if find::handle_find_shortcut(
+            ui.ctx(),
+            &mut self.search,
+            self.left_had_focus || self.right_had_focus,
+        ) {
+            let side = if self.right_had_focus {
+                SearchSide::Right
+            } else {
+                SearchSide::Left
+            };
+            if side != self.search_side {
+                // 命中缓存只按查询/大小写失效，切换范围必须显式重算，避免旧范围的字符下标写进另一侧编辑器
+                self.search_side = side;
+                self.search.clear_current();
+                self.search.invalidate_matches();
+            }
+            log::info!(
+                "文本对比：Ctrl+F 打开查找栏（上一帧左侧焦点={}, 右侧焦点={}）",
+                self.left_had_focus,
+                self.right_had_focus
+            );
+        }
+
         ui.heading("📝 文本对比工具");
         ui.separator();
+
+        if self.search.is_visible() {
+            self.render_search_bar(ui);
+        }
 
         let available_height = ui.available_height() - 120.0;
         let syntax_name = self.get_syntax_name();
@@ -185,6 +360,8 @@ impl DiffViewerUi {
                 let highlighter = &self.highlighter;
                 let cache = &self.left_highlight_cache;
                 let line_count = self.left_text.lines().count();
+                let search_active =
+                    self.search.is_visible() && self.search_side == SearchSide::Left;
                 ui.horizontal(|ui| {
                     let gutter_origin = ui.cursor().left_top();
                     ui.allocate_space(egui::vec2(gutter_width, available_height));
@@ -192,6 +369,17 @@ impl DiffViewerUi {
                         .id_salt("diff_edit_left")
                         .max_height(available_height)
                         .show(ui, |ui| {
+                            let editor_id =
+                                ui.make_persistent_id(egui::Id::new("diff_edit_left_editor"));
+                            self.left_editor_id = Some(editor_id);
+                            if self.search_side == SearchSide::Left {
+                                find::apply_pending_selection(
+                                    ui.ctx(),
+                                    editor_id,
+                                    &mut self.search,
+                                );
+                            }
+
                             let mut left_layouter =
                                 |ui: &egui::Ui, string: &str, _wrap_width: f32| {
                                     Self::highlight_text_with_cache(
@@ -205,13 +393,35 @@ impl DiffViewerUi {
                                         ui,
                                     )
                                 };
-                            egui::TextEdit::multiline(&mut self.left_text)
+                            let output = egui::TextEdit::multiline(&mut self.left_text)
                                 .hint_text("在此输入原始文本...")
                                 .layouter(&mut left_layouter)
                                 .desired_width(f32::INFINITY)
                                 .min_size(egui::vec2(0.0, available_height))
                                 .margin(TEXTEDIT_MARGIN)
+                                .id(editor_id)
                                 .show(ui);
+
+                            if output.response.changed() {
+                                self.search.clear_current();
+                                self.search.invalidate_matches();
+                            }
+                            if search_active {
+                                self.search.ensure_matches(&self.left_text);
+                                find::paint_matches(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    self.search.matches(),
+                                    self.search.current(),
+                                );
+                                find::scroll_to_current(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    &mut self.search,
+                                );
+                            }
                         });
                     let scroll_id = ui.make_persistent_id(egui::Id::new("diff_edit_left"));
                     let offset_y = egui::scroll_area::State::load(ui.ctx(), scroll_id)
@@ -251,6 +461,8 @@ impl DiffViewerUi {
                 let highlighter = &self.highlighter;
                 let cache = &self.right_highlight_cache;
                 let line_count = self.right_text.lines().count();
+                let search_active =
+                    self.search.is_visible() && self.search_side == SearchSide::Right;
                 ui.horizontal(|ui| {
                     let gutter_origin = ui.cursor().left_top();
                     ui.allocate_space(egui::vec2(gutter_width, available_height));
@@ -258,6 +470,17 @@ impl DiffViewerUi {
                         .id_salt("diff_edit_right")
                         .max_height(available_height)
                         .show(ui, |ui| {
+                            let editor_id =
+                                ui.make_persistent_id(egui::Id::new("diff_edit_right_editor"));
+                            self.right_editor_id = Some(editor_id);
+                            if self.search_side == SearchSide::Right {
+                                find::apply_pending_selection(
+                                    ui.ctx(),
+                                    editor_id,
+                                    &mut self.search,
+                                );
+                            }
+
                             let mut right_layouter =
                                 |ui: &egui::Ui, string: &str, _wrap_width: f32| {
                                     Self::highlight_text_with_cache(
@@ -271,13 +494,35 @@ impl DiffViewerUi {
                                         ui,
                                     )
                                 };
-                            egui::TextEdit::multiline(&mut self.right_text)
+                            let output = egui::TextEdit::multiline(&mut self.right_text)
                                 .hint_text("在此输入对比文本...")
                                 .layouter(&mut right_layouter)
                                 .desired_width(f32::INFINITY)
                                 .min_size(egui::vec2(0.0, available_height))
                                 .margin(TEXTEDIT_MARGIN)
+                                .id(editor_id)
                                 .show(ui);
+
+                            if output.response.changed() {
+                                self.search.clear_current();
+                                self.search.invalidate_matches();
+                            }
+                            if search_active {
+                                self.search.ensure_matches(&self.right_text);
+                                find::paint_matches(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    self.search.matches(),
+                                    self.search.current(),
+                                );
+                                find::scroll_to_current(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    &mut self.search,
+                                );
+                            }
                         });
                     let scroll_id = ui.make_persistent_id(egui::Id::new("diff_edit_right"));
                     let offset_y = egui::scroll_area::State::load(ui.ctx(), scroll_id)
@@ -311,6 +556,8 @@ impl DiffViewerUi {
                 std::mem::swap(&mut self.left_text, &mut self.right_text);
                 std::mem::swap(&mut self.left_file_name, &mut self.right_file_name);
                 self.clear_cache();
+                self.search.clear_current();
+                self.search.invalidate_matches();
             }
             if ui.button("🗑 清空").clicked() {
                 self.left_text.clear();
@@ -322,6 +569,8 @@ impl DiffViewerUi {
                 self.current_diff_index.set(None);
                 self.pending_navigation_row.set(None);
                 self.clear_cache();
+                self.search.clear_current();
+                self.search.invalidate_matches();
             }
             ui.separator();
             ui.label("语言:");
@@ -348,8 +597,18 @@ impl DiffViewerUi {
                 self.pending_sync_right.set(None);
                 self.current_diff_index.set(None);
                 self.pending_navigation_row.set(None);
+                // 差异视图没有可编辑文本，查找栏随之收起
+                self.search.close();
             }
         });
+
+        // 记录本帧焦点，供下一帧 Ctrl+F 判定使用
+        self.left_had_focus = self
+            .left_editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
+        self.right_had_focus = self
+            .right_editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
     }
 
     // ===================================================================
@@ -1932,6 +2191,8 @@ impl DiffViewerUi {
                     self.left_text = content;
                     self.left_file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
                     self.error = None;
+                    self.search.clear_current();
+                    self.search.invalidate_matches();
                 }
                 Err(e) => {
                     self.error = Some(format!("读取文件失败: {}", e));
@@ -1951,6 +2212,8 @@ impl DiffViewerUi {
                     self.right_file_name =
                         path.file_name().map(|n| n.to_string_lossy().to_string());
                     self.error = None;
+                    self.search.clear_current();
+                    self.search.invalidate_matches();
                     if let Some(ext) = path.extension() {
                         if let Some(name) = self
                             .highlighter
@@ -2131,6 +2394,17 @@ impl DiffViewerUi {
 mod tests {
     use super::*;
 
+    /// 构造一个按键事件
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     fn test_hunks() -> Vec<DiffHunk> {
         vec![
             DiffHunk {
@@ -2247,5 +2521,138 @@ mod tests {
             Some(1),
             4
         ));
+    }
+
+    #[test]
+    fn search_replaces_on_selected_side() {
+        let mut viewer = DiffViewerUi::new();
+        viewer.left_text = "alpha\nbeta\nalpha\n".to_string();
+        viewer.right_text = "alpha\ngamma\n".to_string();
+        viewer.search.open();
+        viewer.search.set_query("alpha");
+        viewer.search.set_replace("omega");
+        viewer.search_side = SearchSide::Left;
+
+        viewer.find_step(true);
+        assert_eq!(viewer.search.ordinal(), Some(1));
+        viewer.replace_current();
+        assert_eq!(viewer.left_text, "omega\nbeta\nalpha\n");
+
+        viewer.search_side = SearchSide::Right;
+        viewer.find_step(true);
+        viewer.replace_current();
+        assert_eq!(viewer.right_text, "omega\ngamma\n");
+    }
+
+    #[test]
+    fn ctrl_f_opens_search_when_editor_focused() {
+        let ctx = egui::Context::default();
+        let mut viewer = DiffViewerUi::new();
+        viewer.left_text = "alpha alpha\n".to_string();
+        viewer.right_text = "alpha\n".to_string();
+        // 预先在左侧建立 2 条命中缓存，再切换右侧（右侧只有 1 条）
+        viewer.search.open();
+        viewer.search.set_query("alpha");
+        viewer.search.ensure_matches(&viewer.left_text);
+        assert_eq!(viewer.search.matches().len(), 2);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.render(ui));
+            },
+        );
+        let editor_id = viewer.left_editor_id.expect("应记录左侧编辑器 Id");
+        ctx.memory_mut(|memory| memory.request_focus(editor_id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.render(ui));
+            },
+        );
+        assert!(viewer.left_had_focus, "应记录到左侧编辑器持有焦点");
+
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("global_search_box")));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.render(ui));
+            },
+        );
+
+        assert!(
+            viewer.search.is_visible(),
+            "上一帧左侧编辑器有焦点时 Ctrl+F 必须打开查找栏"
+        );
+        assert_eq!(viewer.search_side, SearchSide::Left);
+    }
+
+    #[test]
+    fn ctrl_f_switching_side_rebuilds_matches() {
+        let ctx = egui::Context::default();
+        let mut viewer = DiffViewerUi::new();
+        viewer.left_text = "alpha alpha\n".to_string();
+        viewer.right_text = "alpha\n".to_string();
+        viewer.search.open();
+        viewer.search.set_query("alpha");
+        viewer.search.ensure_matches(&viewer.left_text);
+        assert_eq!(viewer.search.matches().len(), 2);
+
+        // 先定位左侧第一处
+        viewer.search_side = SearchSide::Left;
+        viewer.find_step(true);
+        assert!(viewer.search.current().is_some());
+        viewer.left_had_focus = false;
+        viewer.right_had_focus = true;
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.render(ui));
+            },
+        );
+
+        assert_eq!(viewer.search_side, SearchSide::Right);
+        assert_eq!(
+            viewer.search.matches().len(),
+            1,
+            "切换侧别后必须按右侧文本重算命中，不能复用左侧缓存"
+        );
+        assert_eq!(viewer.search.current(), None, "切换侧别后旧命中应清除");
+    }
+
+    #[test]
+    fn split_or_unified_view_closes_search() {
+        let ctx = egui::Context::default();
+        for view_mode in [ViewMode::Split, ViewMode::Unified] {
+            let mut viewer = DiffViewerUi::new();
+            viewer.search.open();
+            viewer.view_mode = view_mode;
+
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.render(ui));
+            });
+
+            assert!(
+                !viewer.search.is_visible(),
+                "差异视图没有可编辑文本，查找栏应关闭"
+            );
+        }
     }
 }

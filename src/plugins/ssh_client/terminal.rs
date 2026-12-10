@@ -1,8 +1,134 @@
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat};
 
+use crate::utils::find::MatchRange;
+
 /// 默认滚动缓冲区大小
 const DEFAULT_SCROLLBACK_SIZE: usize = 10000;
+
+/// 终端输出中的一次查找命中（绝对行号 + 单元格列区间）
+///
+/// 行号按「滚动历史 + 当前屏幕」从上到下编号（0 开始），列区间右端不含；
+/// 绘制与滚动定位都使用同一套单元格坐标，宽字符命中会覆盖它的两个单元格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSearchHit {
+    /// 绝对行号（0 为最早的历史行）
+    pub row: usize,
+    /// 起始单元格列
+    pub start_col: u16,
+    /// 结束单元格列（不含）
+    pub end_col: u16,
+}
+
+/// 搜索快照中的一行文本及其单元格列映射
+#[derive(Debug, Clone, Default)]
+struct TerminalSearchLine {
+    /// 行文本在快照全文中的起始字节
+    start_byte: usize,
+    /// 行文本字节长度（不含换行符）
+    text_len: usize,
+    /// 每个字符所在单元格的起始列
+    columns: Vec<u16>,
+    /// 每个字符所占单元格的结束列（不含）
+    end_columns: Vec<u16>,
+}
+
+/// 终端搜索快照：滚动历史 + 当前屏幕的纯文本
+///
+/// 由 [`TerminalEmulator::search_snapshot`] 生成，包含行到单元格的映射，
+/// 用于把通用查找结果（[`MatchRange`]）还原为终端行列坐标。
+#[derive(Debug, Clone, Default)]
+pub struct TerminalSearchSnapshot {
+    /// 全部可见内容按行拼接的纯文本（行间以 `\n` 分隔）
+    pub text: String,
+    /// 每行的字符列映射
+    lines: Vec<TerminalSearchLine>,
+    /// 快照生成时的历史行数
+    history_rows: usize,
+    /// 快照生成时的屏幕行数
+    screen_rows: u16,
+}
+
+impl TerminalSearchSnapshot {
+    /// 快照是否为空（尚未生成）
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// 把通用查找结果还原为终端行列坐标
+    ///
+    /// 命中跨越换行符时返回 `None`（终端搜索只支持行内匹配，单行输入框也输不出换行）。
+    pub fn locate(&self, range: MatchRange) -> Option<TerminalSearchHit> {
+        let index = self
+            .lines
+            .partition_point(|line| line.start_byte <= range.start_byte)
+            .checked_sub(1)?;
+        let line = self.lines.get(index)?;
+
+        let line_end = line.start_byte.checked_add(line.text_len)?;
+        if range.end_byte > line_end {
+            return None;
+        }
+
+        let local_start = self
+            .text
+            .get(line.start_byte..range.start_byte)?
+            .chars()
+            .count();
+        let local_end = self
+            .text
+            .get(line.start_byte..range.end_byte)?
+            .chars()
+            .count();
+        if local_start >= line.columns.len() || local_end == 0 || local_end > line.columns.len() {
+            return None;
+        }
+
+        Some(TerminalSearchHit {
+            row: index,
+            start_col: line.columns[local_start],
+            end_col: line.end_columns[local_end - 1],
+        })
+    }
+
+    /// 给定滚动偏移下可见的绝对行区间（左闭右开）
+    pub fn visible_rows(&self, scrollback: usize) -> std::ops::Range<usize> {
+        let first = self.history_rows.saturating_sub(scrollback);
+        let end = first
+            .saturating_add(usize::from(self.screen_rows))
+            .min(self.lines.len());
+        first..end
+    }
+
+    /// 指定绝对行的文本在快照全文中的字节区间
+    pub fn line_byte_range(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        let line = self.lines.get(row)?;
+        Some(line.start_byte..line.start_byte.checked_add(line.text_len)?)
+    }
+
+    /// 给定滚动偏移下该行是否可见；可见时返回屏幕行号
+    pub fn visible_row(&self, row: usize, scrollback: usize) -> Option<u16> {
+        let first_visible = self.history_rows.saturating_sub(scrollback);
+        let display_row = row.checked_sub(first_visible)?;
+        let display_row = u16::try_from(display_row).ok()?;
+        (display_row < self.screen_rows).then_some(display_row)
+    }
+
+    /// 让指定绝对行可见所需的滚动偏移
+    ///
+    /// 当前偏移已经能看到该行时保持不变；否则把它放到屏幕中部附近。
+    pub fn scrollback_to_reveal(&self, row: usize, current: usize) -> usize {
+        if self.visible_row(row, current).is_some() {
+            return current;
+        }
+
+        let desired_display = usize::from(self.screen_rows / 2);
+        self.history_rows
+            .saturating_add(desired_display)
+            .saturating_sub(row)
+            .min(self.history_rows)
+    }
+}
 
 /// 终端仿真器（封装 vt100 解析器 + egui 渲染）
 pub struct TerminalEmulator {
@@ -109,6 +235,103 @@ impl TerminalEmulator {
     /// 获取当前可见终端的纯文本内容
     pub fn visible_text(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    /// 生成终端搜索快照（滚动历史 + 当前屏幕）
+    ///
+    /// 通过临时移动滚动偏移逐屏读取全部行，读取完成后恢复原偏移；
+    /// 每行同时记录字符到单元格列的映射，供命中高亮与滚动定位使用。
+    pub fn search_snapshot(&mut self) -> TerminalSearchSnapshot {
+        let (cols, rows) = self.size();
+        let history = self.scrollback_count();
+        let saved_scrollback = self.scrollback();
+        let mut collected: Vec<(String, Vec<u16>, Vec<u16>)> = Vec::new();
+
+        let mut offset = history;
+        while offset > 0 && rows > 0 {
+            self.parser.set_scrollback(offset);
+            let history_rows = offset.min(usize::from(rows));
+            let history_rows = u16::try_from(history_rows).unwrap_or(rows);
+            for row in 0..history_rows {
+                collected.push(Self::collect_search_line(self.parser.screen(), row, cols));
+            }
+            offset -= usize::from(history_rows);
+        }
+
+        // 当前屏幕（偏移 0）；历史为 0 时这里也是唯一的数据来源
+        self.parser.set_scrollback(0);
+        for row in 0..rows {
+            collected.push(Self::collect_search_line(self.parser.screen(), row, cols));
+        }
+        self.parser.set_scrollback(saved_scrollback);
+
+        let mut snapshot = TerminalSearchSnapshot {
+            history_rows: history,
+            screen_rows: rows,
+            ..Default::default()
+        };
+        for (index, (line_text, columns, end_columns)) in collected.into_iter().enumerate() {
+            if index > 0 {
+                snapshot.text.push('\n');
+            }
+            let start_byte = snapshot.text.len();
+            let text_len = line_text.len();
+            snapshot.text.push_str(&line_text);
+            snapshot.lines.push(TerminalSearchLine {
+                start_byte,
+                text_len,
+                columns,
+                end_columns,
+            });
+        }
+
+        snapshot
+    }
+
+    /// 收集一行可搜索文本及每个字符的单元格列
+    ///
+    /// 空单元格按空格占位（保证字符下标与列映射一一对应），
+    /// 行尾空格会被裁掉；宽字符记录其两个单元格的跨度。
+    fn collect_search_line(
+        screen: &vt100::Screen,
+        row: u16,
+        cols: u16,
+    ) -> (String, Vec<u16>, Vec<u16>) {
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        let mut end_columns = Vec::new();
+
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+
+            let width = if cell.is_wide() { 2 } else { 1 };
+            let end_col = col.saturating_add(width).min(cols);
+            let contents = cell.contents();
+            if contents.is_empty() {
+                text.push(' ');
+                columns.push(col);
+                end_columns.push(end_col);
+            } else {
+                for character in contents.chars() {
+                    text.push(character);
+                    columns.push(col);
+                    end_columns.push(end_col);
+                }
+            }
+        }
+
+        while text.ends_with(' ') {
+            text.pop();
+            columns.pop();
+            end_columns.pop();
+        }
+
+        (text, columns, end_columns)
     }
 
     /// 将宽字符后半单元格位置归一化到该字符的起始单元格
@@ -722,6 +945,75 @@ mod tests {
         terminal.process(b"hello\r\nworld");
 
         assert_eq!(terminal.visible_text(), "hello\nworld");
+    }
+
+    #[test]
+    fn search_snapshot_covers_history_and_screen() {
+        let mut terminal = TerminalEmulator::new(12, 3, 14.0);
+        for index in 0..10 {
+            terminal.process(format!("L{index}\r\n").as_bytes());
+        }
+
+        let snapshot = terminal.search_snapshot();
+        // 8 行历史 + 3 行屏幕（最后一行可能为空，用 split 统计）
+        assert_eq!(snapshot.text.split('\n').count(), 11);
+        assert!(snapshot.text.starts_with("L0\nL1"));
+        assert!(snapshot.text.contains("L9"));
+
+        let hit = snapshot
+            .locate(crate::utils::find::find_all(&snapshot.text, "L5", true)[0])
+            .expect("历史行应可定位");
+        assert_eq!(hit.row, 5, "L5 是第 6 个绝对行");
+        assert_eq!((hit.start_col, hit.end_col), (0, 2));
+
+        // 恢复原滚动偏移，不干扰界面状态
+        assert_eq!(terminal.scrollback(), 0);
+    }
+
+    #[test]
+    fn search_snapshot_preserves_scrollback_and_reveals_hits() {
+        let mut terminal = TerminalEmulator::new(12, 3, 14.0);
+        for index in 0..10 {
+            terminal.process(format!("L{index}\r\n").as_bytes());
+        }
+        terminal.set_scrollback(3);
+
+        let snapshot = terminal.search_snapshot();
+        assert_eq!(terminal.scrollback(), 3, "快照读取后应恢复原滚动偏移");
+
+        let hit = snapshot
+            .locate(crate::utils::find::find_all(&snapshot.text, "L0", true)[0])
+            .expect("最早的历史行应可定位");
+        assert_eq!(hit.row, 0);
+        assert_eq!(snapshot.visible_row(0, terminal.scrollback()), None);
+
+        let target = snapshot.scrollback_to_reveal(0, terminal.scrollback());
+        terminal.set_scrollback(target);
+        assert!(
+            terminal.visible_text().contains("L0"),
+            "滚动后应能看到最早的历史行"
+        );
+    }
+
+    #[test]
+    fn search_snapshot_maps_wide_character_columns() {
+        let mut terminal = TerminalEmulator::new(6, 2, 14.0);
+        terminal.process("中ab".as_bytes());
+
+        let snapshot = terminal.search_snapshot();
+        let wide = snapshot
+            .locate(crate::utils::find::find_all(&snapshot.text, "中", true)[0])
+            .expect("宽字符应可定位");
+        assert_eq!((wide.start_col, wide.end_col), (0, 2), "宽字符占两个单元格");
+
+        let ascii = snapshot
+            .locate(crate::utils::find::find_all(&snapshot.text, "a", true)[0])
+            .expect("宽字符之后的 ASCII 应可定位");
+        assert_eq!(
+            (ascii.start_col, ascii.end_col),
+            (2, 3),
+            "宽字符后半单元格不参与列映射"
+        );
     }
 
     #[test]

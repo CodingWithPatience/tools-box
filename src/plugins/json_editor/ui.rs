@@ -4,7 +4,28 @@ use egui::TextStyle;
 use egui::text::LayoutJob;
 
 use super::processor;
+use crate::utils::find::{self, FindBarConfig, FindState};
 use crate::utils::highlight::SyntaxHighlighter;
+
+/// 查找范围
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SearchTarget {
+    /// 左侧输入区
+    #[default]
+    Input,
+    /// 右侧输出区（仅「原始」编辑模式）
+    Output,
+}
+
+impl SearchTarget {
+    /// 显示名称
+    fn label(self) -> &'static str {
+        match self {
+            Self::Input => "输入区",
+            Self::Output => "输出区",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FoldRegion {
@@ -41,6 +62,18 @@ pub struct JsonEditorUi {
     highlight_enabled: bool,
     /// 输出区已折叠区域的起始行
     collapsed_output_regions: BTreeSet<usize>,
+    /// 查找 / 替换状态
+    search: FindState,
+    /// 当前查找范围
+    search_target: SearchTarget,
+    /// 输入编辑器的持久 Id（查找选区需要写它的光标状态）
+    input_editor_id: Option<egui::Id>,
+    /// 输出编辑器的持久 Id（原始编辑模式下存在）
+    output_editor_id: Option<egui::Id>,
+    /// 上一帧输入区是否持有键盘焦点（Ctrl+F 判定必须用它，见 `find::handle_find_shortcut`）
+    input_had_focus: bool,
+    /// 上一帧输出区是否持有键盘焦点
+    output_had_focus: bool,
 }
 
 impl JsonEditorUi {
@@ -56,6 +89,12 @@ impl JsonEditorUi {
             highlighter: SyntaxHighlighter::new(),
             highlight_enabled: true,
             collapsed_output_regions: BTreeSet::new(),
+            search: FindState::new(),
+            search_target: SearchTarget::Input,
+            input_editor_id: None,
+            output_editor_id: None,
+            input_had_focus: false,
+            output_had_focus: false,
         }
     }
 
@@ -84,6 +123,144 @@ impl JsonEditorUi {
             self.status_is_error = false;
         }
         self.collapsed_output_regions.clear();
+        self.invalidate_search_for(SearchTarget::Output);
+    }
+
+    /// 指定范围的文本变化后让查找命中失效
+    fn invalidate_search_for(&mut self, target: SearchTarget) {
+        if self.search_target == target {
+            self.search.clear_current();
+            self.search.invalidate_matches();
+        }
+    }
+
+    /// 在当前查找范围中跳转到下一个 / 上一个匹配
+    fn find_step(&mut self, forward: bool) {
+        match self.search_target {
+            SearchTarget::Input => {
+                self.search.step(&self.input, forward);
+            }
+            SearchTarget::Output if !self.highlight_enabled => {
+                self.search.step(&self.output, forward);
+            }
+            SearchTarget::Output => {
+                self.search
+                    .set_message("输出区在高亮模式下不可搜索，请切换到原始模式");
+            }
+        }
+    }
+
+    /// 替换当前查找范围的当前匹配
+    fn replace_current(&mut self) {
+        match self.search_target {
+            SearchTarget::Input => {
+                if let find::ReplaceOutcome::Replaced { .. } =
+                    self.search.replace_current(&mut self.input)
+                {
+                    self.update_stats();
+                }
+            }
+            SearchTarget::Output if !self.highlight_enabled => {
+                self.search.replace_current(&mut self.output);
+                self.collapsed_output_regions.clear();
+            }
+            SearchTarget::Output => {
+                self.search
+                    .set_message("输出区在高亮模式下不可搜索，请切换到原始模式");
+            }
+        }
+    }
+
+    /// 替换当前查找范围的全部匹配
+    fn replace_all_matches(&mut self) {
+        match self.search_target {
+            SearchTarget::Input => {
+                if self
+                    .search
+                    .replace_all_in(&mut self.input)
+                    .is_some_and(|count| count > 0)
+                {
+                    self.update_stats();
+                }
+            }
+            SearchTarget::Output if !self.highlight_enabled => {
+                self.search.replace_all_in(&mut self.output);
+                self.collapsed_output_regions.clear();
+            }
+            SearchTarget::Output => {
+                self.search
+                    .set_message("输出区在高亮模式下不可搜索，请切换到原始模式");
+            }
+        }
+    }
+
+    /// 渲染查找 / 替换栏
+    fn render_search_bar(&mut self, ui: &mut egui::Ui) {
+        // 输出区切回高亮模式后无法编辑，查找范围回落到输入区
+        if self.search_target == SearchTarget::Output && self.highlight_enabled {
+            self.search_target = SearchTarget::Input;
+            self.search.clear_current();
+            self.search.invalidate_matches();
+        }
+
+        let mut target = self.search_target;
+        let output_searchable = !self.highlight_enabled;
+        match target {
+            SearchTarget::Input => self.search.ensure_matches(&self.input),
+            SearchTarget::Output => self.search.ensure_matches(&self.output),
+        }
+
+        let config = FindBarConfig::new("json_editor_find").with_replace(true);
+        let response = find::show_find_bar(ui, &mut self.search, &config, |ui| {
+            let mut changed = false;
+            ui.label("范围");
+            if ui
+                .selectable_label(target == SearchTarget::Input, SearchTarget::Input.label())
+                .clicked()
+            {
+                target = SearchTarget::Input;
+                changed = true;
+            }
+            if output_searchable {
+                if ui
+                    .selectable_label(target == SearchTarget::Output, SearchTarget::Output.label())
+                    .clicked()
+                {
+                    target = SearchTarget::Output;
+                    changed = true;
+                }
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::SelectableLabel::new(target == SearchTarget::Output, "输出区"),
+                )
+                .on_hover_text("输出区仅在「原始」编辑模式下可搜索");
+            }
+            ui.separator();
+            changed
+        });
+
+        if target != self.search_target {
+            self.search_target = target;
+            self.search.clear_current();
+            self.search.invalidate_matches();
+        }
+
+        if response.previous {
+            self.find_step(false);
+        }
+        if response.next {
+            self.find_step(true);
+        }
+        if response.replace_one {
+            self.replace_current();
+        }
+        if response.replace_all {
+            self.replace_all_matches();
+        }
+        if response.close {
+            self.search.close();
+        }
     }
 
     /// 复制文本到剪贴板
@@ -268,6 +445,8 @@ impl JsonEditorUi {
                 self.status_msg = "已清空".to_string();
                 self.status_is_error = false;
                 self.collapsed_output_regions.clear();
+                self.search.clear_current();
+                self.search.invalidate_matches();
             }
 
             // 复制输出
@@ -285,6 +464,27 @@ impl JsonEditorUi {
                     std::mem::swap(&mut self.input, &mut self.output);
                     self.update_stats();
                     self.collapsed_output_regions.clear();
+                    self.search.clear_current();
+                    self.search.invalidate_matches();
+                }
+            }
+
+            ui.separator();
+
+            // 查找 / 替换（Ctrl+F 由 `find::handle_find_shortcut` 统一接管）
+            let find_visible = self.search.is_visible();
+            if ui
+                .add_enabled(
+                    !self.input.is_empty() || !self.output.is_empty(),
+                    egui::SelectableLabel::new(find_visible, "🔍 查找"),
+                )
+                .on_hover_text("查找 / 替换（Ctrl+F）")
+                .clicked()
+            {
+                if find_visible {
+                    self.search.close();
+                } else {
+                    self.search.open();
                 }
             }
         });
@@ -300,23 +500,51 @@ impl JsonEditorUi {
         });
 
         let editor_height = (height - 30.0).max(80.0);
+        let search_active = self.search.is_visible() && self.search_target == SearchTarget::Input;
         let response = egui::ScrollArea::both()
             .id_salt("json_input_scroll")
             .max_height(editor_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_sized(
-                    [ui.available_width(), editor_height],
-                    egui::TextEdit::multiline(&mut self.input)
-                        .font(egui::TextStyle::Monospace)
-                        .code_editor(),
-                )
+                let editor_id = ui.make_persistent_id(egui::Id::new("json_editor_input"));
+                self.input_editor_id = Some(editor_id);
+                if self.search_target == SearchTarget::Input {
+                    find::apply_pending_selection(ui.ctx(), editor_id, &mut self.search);
+                }
+
+                let output = egui::TextEdit::multiline(&mut self.input)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .id(editor_id)
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(ui.available_width(), editor_height))
+                    .show(ui);
+
+                if search_active {
+                    self.search.ensure_matches(&self.input);
+                    find::paint_matches(
+                        ui,
+                        &output.galley,
+                        output.galley_pos,
+                        self.search.matches(),
+                        self.search.current(),
+                    );
+                    find::scroll_to_current(
+                        ui,
+                        &output.galley,
+                        output.galley_pos,
+                        &mut self.search,
+                    );
+                }
+
+                output.response
             })
             .inner;
 
         // 输入变化时更新统计和校验
         if response.changed() {
             self.update_stats();
+            self.invalidate_search_for(SearchTarget::Input);
         }
     }
 
@@ -459,6 +687,8 @@ impl JsonEditorUi {
         let editor_height = (height - 30.0).max(80.0);
 
         if self.highlight_enabled && !self.output.is_empty() {
+            // 高亮渲染不可编辑，查找范围不能停留在输出区
+            self.output_editor_id = None;
             // 启用语法高亮模式，以只读方式渲染带颜色的 JSON
             let font_size = ui
                 .style()
@@ -495,21 +725,50 @@ impl JsonEditorUi {
             }
         } else {
             // 原始编辑模式
+            let search_active =
+                self.search.is_visible() && self.search_target == SearchTarget::Output;
             let response = egui::ScrollArea::both()
                 .id_salt("json_output_scroll")
                 .max_height(editor_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), editor_height],
-                        egui::TextEdit::multiline(&mut self.output)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor(),
-                    )
+                    let editor_id = ui.make_persistent_id(egui::Id::new("json_editor_output"));
+                    self.output_editor_id = Some(editor_id);
+                    if self.search_target == SearchTarget::Output {
+                        find::apply_pending_selection(ui.ctx(), editor_id, &mut self.search);
+                    }
+
+                    let output = egui::TextEdit::multiline(&mut self.output)
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .id(editor_id)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(ui.available_width(), editor_height))
+                        .show(ui);
+
+                    if search_active {
+                        self.search.ensure_matches(&self.output);
+                        find::paint_matches(
+                            ui,
+                            &output.galley,
+                            output.galley_pos,
+                            self.search.matches(),
+                            self.search.current(),
+                        );
+                        find::scroll_to_current(
+                            ui,
+                            &output.galley,
+                            output.galley_pos,
+                            &mut self.search,
+                        );
+                    }
+
+                    output.response
                 })
                 .inner;
             if response.changed() {
                 self.collapsed_output_regions.clear();
+                self.invalidate_search_for(SearchTarget::Output);
             }
         }
     }
@@ -543,12 +802,41 @@ impl JsonEditorUi {
 
     /// 渲染完整的 JSON 编辑器 UI
     pub fn render(&mut self, ui: &mut egui::Ui) {
+        // Ctrl+F：与 app 级「聚焦插件搜索框」共用。焦点判定必须用**上一帧**记录的编辑器焦点：
+        // app 的 handle_shortcuts 先执行，本帧焦点可能已被全局搜索框抢走。
+        if find::handle_find_shortcut(
+            ui.ctx(),
+            &mut self.search,
+            self.input_had_focus || self.output_had_focus,
+        ) {
+            let target = if self.output_had_focus && !self.highlight_enabled {
+                SearchTarget::Output
+            } else {
+                SearchTarget::Input
+            };
+            if target != self.search_target {
+                // 命中缓存只按查询/大小写失效，切换范围必须显式重算，避免旧范围的字符下标写进新编辑器
+                self.search_target = target;
+                self.search.clear_current();
+                self.search.invalidate_matches();
+            }
+            log::info!(
+                "JSON 编辑器：Ctrl+F 打开查找栏（上一帧输入焦点={}, 输出焦点={}）",
+                self.input_had_focus,
+                self.output_had_focus
+            );
+        }
+
         ui.heading("📋 JSON 编辑器");
         ui.separator();
 
         // 操作按钮
         self.render_actions(ui);
         ui.add_space(4.0);
+
+        if self.search.is_visible() {
+            self.render_search_bar(ui);
+        }
 
         // 输入、输出区左右等宽排列
         let editor_height = (ui.available_height() - 34.0).max(160.0);
@@ -571,12 +859,31 @@ impl JsonEditorUi {
 
         // 状态栏
         self.render_status_bar(ui);
+
+        // 记录本帧焦点，供下一帧 Ctrl+F 判定使用
+        self.input_had_focus = self
+            .input_editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
+        self.output_had_focus = self
+            .output_editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 构造一个按键事件
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
 
     fn highlighted_job(ui: &JsonEditorUi, text: &str, is_dark_mode: bool) -> LayoutJob {
         JsonEditorUi::get_highlighted_line_job(
@@ -749,6 +1056,203 @@ mod tests {
         assert_eq!(
             array_region.and_then(|region| JsonEditorUi::folded_closing_suffix(&lines, region)),
             Some("],")
+        );
+    }
+
+    #[test]
+    fn search_and_replace_updates_input() {
+        let mut editor = JsonEditorUi::new();
+        editor.input = "{\n  \"name\": \"a\",\n  \"name2\": \"b\"\n}".to_string();
+        editor.update_stats();
+        editor.search.open();
+        editor.search.set_query("name");
+        editor.search.set_replace("key");
+
+        editor.find_step(true);
+        assert_eq!(editor.search.ordinal(), Some(1));
+        assert!(editor.search.message().contains("第 2 行"));
+
+        editor.replace_current();
+        assert!(
+            editor.input.contains("\"key\""),
+            "替换应更新输入区文本，实际={:?}",
+            editor.input
+        );
+        assert_eq!(editor.search.ordinal(), None, "替换后当前命中应清空");
+    }
+
+    #[test]
+    fn search_ignores_output_in_highlight_mode() {
+        let mut editor = JsonEditorUi::new();
+        editor.output = "{\"name\": \"a\"}".to_string();
+        editor.highlight_enabled = true;
+        editor.search_target = SearchTarget::Output;
+        editor.search.open();
+        editor.search.set_query("name");
+
+        editor.find_step(true);
+        assert_eq!(editor.search.current(), None);
+        assert!(editor.search.message().contains("高亮模式"));
+    }
+
+    #[test]
+    fn search_works_on_raw_output() {
+        let mut editor = JsonEditorUi::new();
+        editor.output = "{\"name\": \"a\"}".to_string();
+        editor.highlight_enabled = false;
+        editor.search_target = SearchTarget::Output;
+        editor.search.open();
+        editor.search.set_query("name");
+        editor.search.set_replace("key");
+
+        editor.find_step(true);
+        assert!(editor.search.current().is_some(), "原始模式应能搜索输出区");
+        editor.replace_current();
+        assert!(editor.output.contains("\"key\""), "替换应更新输出区");
+    }
+
+    #[test]
+    fn renders_search_bar_without_panic() {
+        let ctx = egui::Context::default();
+        let mut editor = JsonEditorUi::new();
+        editor.input = "{\"name\": \"a\"}".to_string();
+        editor.output = "{\"name\": \"a\"}".to_string();
+        editor.highlight_enabled = false;
+        editor.update_stats();
+        editor.search.open();
+        editor.search.set_query("name");
+        editor.find_step(true);
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+
+        assert!(editor.search.is_visible(), "渲染不应关闭查找栏");
+        assert!(editor.input_editor_id.is_some(), "应记录输入编辑器 Id");
+    }
+
+    #[test]
+    fn ctrl_f_selects_output_range_when_output_focused() {
+        let ctx = egui::Context::default();
+        let mut editor = JsonEditorUi::new();
+        editor.input = "{\"name\": \"a\", \"name2\": \"b\"}".to_string();
+        editor.output = "{\"other\": \"name\"}".to_string();
+        editor.highlight_enabled = false;
+        editor.update_stats();
+        // 预先用输入区建立 2 条命中缓存，再切换到输出区（输出区只有 1 条）
+        editor.search.open();
+        editor.search.set_query("name");
+        editor.search.ensure_matches(&editor.input);
+        assert_eq!(editor.search.matches().len(), 2);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+        let output_id = editor.output_editor_id.expect("应记录输出编辑器 Id");
+        ctx.memory_mut(|memory| memory.request_focus(output_id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+        assert!(editor.output_had_focus, "应记录到输出区持有焦点");
+
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("global_search_box")));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+
+        assert!(editor.search.is_visible(), "应打开查找栏");
+        assert_eq!(
+            editor.search_target,
+            SearchTarget::Output,
+            "上一帧输出区有焦点时查找范围应为输出区"
+        );
+        assert_eq!(
+            editor.search.matches().len(),
+            1,
+            "切换范围后必须按输出区文本重算命中，不能复用输入区缓存"
+        );
+        assert_eq!(
+            editor.search.current(),
+            None,
+            "切换范围后旧范围的当前命中必须清除"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_opens_search_when_editor_focused() {
+        let ctx = egui::Context::default();
+        let mut editor = JsonEditorUi::new();
+        editor.input = "{\"name\": \"a\"}".to_string();
+        editor.update_stats();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+        let editor_id = editor.input_editor_id.expect("应记录输入编辑器 Id");
+        ctx.memory_mut(|memory| memory.request_focus(editor_id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+        assert!(editor.input_had_focus, "应记录到输入区持有焦点");
+
+        // 模拟 app 的 handle_shortcuts 在本帧抢先聚焦全局搜索框
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("global_search_box")));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.render(ui));
+            },
+        );
+
+        assert!(
+            editor.search.is_visible(),
+            "上一帧输入区有焦点时 Ctrl+F 必须打开查找栏"
         );
     }
 }

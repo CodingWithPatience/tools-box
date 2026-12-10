@@ -6,6 +6,7 @@ use egui::{Color32, RichText, Ui};
 use super::markdown::MarkdownRenderer;
 use super::models::{NoteEntry, NoteFolder, NoteForm, NoteViewMode};
 use super::store::NoteStore;
+use crate::utils::find::{self, FindBarConfig, FindState};
 
 /// UI 操作枚举（用于延迟执行）
 enum UiAction {
@@ -58,6 +59,12 @@ pub struct NoteTakerUi {
     markdown_renderer: MarkdownRenderer,
     /// 左侧面板宽度
     left_panel_width: f32,
+    /// 查找 / 替换状态
+    search: FindState,
+    /// 内容编辑器的持久 Id（查找选区需要写它的光标状态）
+    content_editor_id: Option<egui::Id>,
+    /// 上一帧内容编辑器是否持有键盘焦点（Ctrl+F 判定必须用它）
+    content_had_focus: bool,
 }
 
 impl NoteTakerUi {
@@ -84,6 +91,9 @@ impl NoteTakerUi {
             export_receiver: None,
             markdown_renderer: MarkdownRenderer::new(),
             left_panel_width: 200.0, // 默认宽度
+            search: FindState::new(),
+            content_editor_id: None,
+            content_had_focus: false,
         }
     }
 
@@ -419,8 +429,62 @@ impl NoteTakerUi {
         }
     }
 
+    /// 在当前笔记中查找下一个 / 上一个匹配
+    fn find_step(&mut self, forward: bool) {
+        self.search.step(&self.form.content, forward);
+    }
+
+    /// 替换当前匹配
+    fn replace_current(&mut self) {
+        self.search.replace_current(&mut self.form.content);
+    }
+
+    /// 替换全部匹配
+    fn replace_all_matches(&mut self) {
+        self.search.replace_all_in(&mut self.form.content);
+    }
+
+    /// 渲染查找 / 替换栏
+    fn render_search_bar(&mut self, ui: &mut Ui) {
+        self.search.ensure_matches(&self.form.content);
+        let config = FindBarConfig::new("note_taker_find").with_replace(true);
+        let response = find::show_find_bar(ui, &mut self.search, &config, |_| false);
+
+        if response.previous {
+            self.find_step(false);
+        }
+        if response.next {
+            self.find_step(true);
+        }
+        if response.replace_one {
+            self.replace_current();
+        }
+        if response.replace_all {
+            self.replace_all_matches();
+        }
+        if response.close {
+            self.search.close();
+        }
+    }
+
     /// 渲染笔记编辑器
     fn render_note_editor(&mut self, ui: &mut Ui, conn: &rusqlite::Connection, note_id: i64) {
+        // Ctrl+F：与 app 级「聚焦插件搜索框」共用。焦点判定必须用**上一帧**记录的编辑器焦点：
+        // app 的 handle_shortcuts 先执行，本帧焦点可能已被全局搜索框抢走。
+        if find::handle_find_shortcut(ui.ctx(), &mut self.search, self.content_had_focus) {
+            // 预览模式没有可编辑文本，先切回编辑模式再定位
+            if self.view_mode == NoteViewMode::Preview {
+                self.set_view_mode(NoteViewMode::Edit);
+            }
+            log::info!(
+                "临时笔记：Ctrl+F 打开查找栏（上一帧内容编辑器焦点={}）",
+                self.content_had_focus
+            );
+        }
+        if self.view_mode == NoteViewMode::Preview && self.search.is_visible() {
+            self.search.close();
+        }
+
         // 标题编辑
         ui.horizontal(|ui| {
             ui.label("标题:");
@@ -470,6 +534,10 @@ impl NoteTakerUi {
         });
         ui.add_space(5.0);
 
+        if self.search.is_visible() {
+            self.render_search_bar(ui);
+        }
+
         // 内容编辑区（占据剩余空间）
         let bottom_bar_height = 40.0;
         let content_height = (ui.available_height() - bottom_bar_height).max(200.0);
@@ -489,6 +557,7 @@ impl NoteTakerUi {
 
         match self.view_mode {
             NoteViewMode::Edit => {
+                let search_active = self.search.is_visible();
                 let output = egui::ScrollArea::vertical()
                     .id_salt("note_content_scroll")
                     .max_height(content_height)
@@ -496,13 +565,38 @@ impl NoteTakerUi {
                     .show(ui, |ui| {
                         // multiline TextEdit 内容自然撑开，由外层 ScrollArea 统一管理滚动。
                         let editor_width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.form.content)
-                                .hint_text("输入笔记内容，支持 Markdown 格式")
-                                .desired_width(editor_width)
-                                .min_size(egui::vec2(editor_width, content_height))
-                                .code_editor(),
-                        );
+                        let editor_id = ui.make_persistent_id(egui::Id::new("note_content_editor"));
+                        self.content_editor_id = Some(editor_id);
+                        find::apply_pending_selection(ui.ctx(), editor_id, &mut self.search);
+
+                        let output = egui::TextEdit::multiline(&mut self.form.content)
+                            .hint_text("输入笔记内容，支持 Markdown 格式")
+                            .desired_width(editor_width)
+                            .min_size(egui::vec2(editor_width, content_height))
+                            .code_editor()
+                            .id(editor_id)
+                            .show(ui);
+
+                        if output.response.changed() {
+                            self.search.clear_current();
+                            self.search.invalidate_matches();
+                        }
+                        if search_active {
+                            self.search.ensure_matches(&self.form.content);
+                            find::paint_matches(
+                                ui,
+                                &output.galley,
+                                output.galley_pos,
+                                self.search.matches(),
+                                self.search.current(),
+                            );
+                            find::scroll_to_current(
+                                ui,
+                                &output.galley,
+                                output.galley_pos,
+                                &mut self.search,
+                            );
+                        }
                     });
                 self.editor_scroll_offset = output.state.offset.y;
             }
@@ -542,6 +636,7 @@ impl NoteTakerUi {
                     });
             }
             NoteViewMode::Split => {
+                let search_active = self.search.is_visible();
                 ui.columns(2, |columns| {
                     let editor_width = columns[0].available_width();
                     let previous_editor_scroll_offset = self.editor_scroll_offset;
@@ -551,13 +646,39 @@ impl NoteTakerUi {
                         .vertical_scroll_offset(self.editor_scroll_offset)
                         .show(&mut columns[0], |ui| {
                             // multiline TextEdit 内容自然撑开，由源码栏统一管理滚动。
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.form.content)
-                                    .hint_text("输入笔记内容，支持 Markdown 格式")
-                                    .desired_width(editor_width)
-                                    .min_size(egui::vec2(editor_width, content_height))
-                                    .code_editor(),
-                            );
+                            let editor_id =
+                                ui.make_persistent_id(egui::Id::new("note_content_editor"));
+                            self.content_editor_id = Some(editor_id);
+                            find::apply_pending_selection(ui.ctx(), editor_id, &mut self.search);
+
+                            let output = egui::TextEdit::multiline(&mut self.form.content)
+                                .hint_text("输入笔记内容，支持 Markdown 格式")
+                                .desired_width(editor_width)
+                                .min_size(egui::vec2(editor_width, content_height))
+                                .code_editor()
+                                .id(editor_id)
+                                .show(ui);
+
+                            if output.response.changed() {
+                                self.search.clear_current();
+                                self.search.invalidate_matches();
+                            }
+                            if search_active {
+                                self.search.ensure_matches(&self.form.content);
+                                find::paint_matches(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    self.search.matches(),
+                                    self.search.current(),
+                                );
+                                find::scroll_to_current(
+                                    ui,
+                                    &output.galley,
+                                    output.galley_pos,
+                                    &mut self.search,
+                                );
+                            }
                         });
                     self.editor_scroll_offset = editor_output.state.offset.y;
 
@@ -676,6 +797,11 @@ impl NoteTakerUi {
                 }
             });
         });
+
+        // 记录本帧焦点，供下一帧 Ctrl+F 判定使用
+        self.content_had_focus = self
+            .content_editor_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
     }
 
     /// 渲染状态栏
@@ -773,6 +899,8 @@ impl NoteTakerUi {
                 self.preview_scroll_offset = 0.0;
                 self.pending_scroll_sync = None;
                 self.pending_heading_index = None;
+                self.search.clear_current();
+                self.search.invalidate_matches();
             }
             Ok(None) => {
                 self.error = Some("笔记不存在".to_string());
@@ -799,6 +927,10 @@ impl NoteTakerUi {
         };
         self.view_mode = mode;
         self.pending_scroll_sync = Some(offset);
+        // 预览模式没有可编辑文本，查找栏随之收起
+        if mode == NoteViewMode::Preview {
+            self.search.close();
+        }
     }
 
     fn render_heading_selector(&mut self, ui: &mut Ui, max_menu_height: f32) -> bool {
@@ -1176,6 +1308,17 @@ fn ensure_markdown_export_extension(mut path: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// 构造一个按键事件
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     #[test]
     fn should_sync_scroll_position_when_switching_view_mode() {
         let mut ui = NoteTakerUi::new();
@@ -1214,5 +1357,122 @@ mod tests {
             ensure_markdown_export_extension(PathBuf::from("笔记.markdown")),
             PathBuf::from("笔记.markdown")
         );
+    }
+
+    #[test]
+    fn search_and_replace_updates_note_content() {
+        let mut ui = NoteTakerUi::new();
+        ui.form.content = "# 标题\n正文 key\n再次 key\n".to_string();
+        ui.search.open();
+        ui.search.set_query("key");
+        ui.search.set_replace("参数");
+
+        ui.find_step(true);
+        assert_eq!(ui.search.ordinal(), Some(1));
+        ui.replace_current();
+        assert_eq!(ui.form.content, "# 标题\n正文 参数\n再次 key\n");
+
+        ui.find_step(true);
+        ui.replace_current();
+        assert_eq!(ui.form.content, "# 标题\n正文 参数\n再次 参数\n");
+    }
+
+    #[test]
+    fn ctrl_f_opens_search_from_preview_when_editor_had_focus() {
+        let conn = rusqlite::Connection::open_in_memory().expect("创建内存数据库失败");
+        let ctx = egui::Context::default();
+        let mut state = NoteTakerUi::new();
+        state.init(&conn);
+        state.form.content = "# 标题\n正文 key\n".to_string();
+        state.selected_note_id = Some(1);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.render(ui, &conn));
+            },
+        );
+        let editor_id = state.content_editor_id.expect("应记录内容编辑器 Id");
+        ctx.memory_mut(|memory| memory.request_focus(editor_id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.render(ui, &conn));
+            },
+        );
+        assert!(state.content_had_focus, "应记录到内容编辑器持有焦点");
+
+        // 模拟 app 的 handle_shortcuts 抢先聚焦全局搜索框，同时切到预览模式
+        state.set_view_mode(NoteViewMode::Preview);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("global_search_box")));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.render(ui, &conn));
+            },
+        );
+
+        assert_eq!(
+            state.view_mode,
+            NoteViewMode::Edit,
+            "预览模式下 Ctrl+F 应先切回编辑模式"
+        );
+        assert!(
+            state.search.is_visible(),
+            "上一帧内容编辑器有焦点时 Ctrl+F 必须打开查找栏"
+        );
+    }
+
+    #[test]
+    fn preview_mode_closes_search() {
+        let mut ui = NoteTakerUi::new();
+        ui.search.open();
+        assert!(ui.search.is_visible());
+
+        ui.set_view_mode(NoteViewMode::Preview);
+        assert!(
+            !ui.search.is_visible(),
+            "预览模式没有可编辑文本，查找栏应关闭"
+        );
+    }
+
+    #[test]
+    fn renders_search_bar_without_panic() {
+        let conn = rusqlite::Connection::open_in_memory().expect("创建内存数据库失败");
+        let ctx = egui::Context::default();
+        let mut state = NoteTakerUi::new();
+        state.init(&conn);
+        state.form.content = "# 标题\n正文 key\n".to_string();
+        state.selected_note_id = Some(1);
+        state.search.open();
+        state.search.set_query("key");
+        state.find_step(true);
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.render(ui, &conn));
+            },
+        );
+
+        assert!(state.search.is_visible(), "编辑模式渲染不应关闭查找栏");
+        assert!(state.content_editor_id.is_some(), "应记录内容编辑器 Id");
     }
 }

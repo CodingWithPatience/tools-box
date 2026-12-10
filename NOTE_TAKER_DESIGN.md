@@ -7,7 +7,8 @@
 | 目录分类 | 支持创建多级目录，按目录组织笔记 | P0 |
 | 笔记管理 | 创建、编辑、删除笔记 | P0 |
 | Markdown 支持 | 支持 Markdown 格式编辑和预览 | P0 |
-| 搜索功能 | 按标题和内容搜索笔记 | P1 |
+| 搜索功能 | 按标题和内容搜索笔记（左侧列表过滤） | P1 |
+| 编辑器内查找 | 在当前笔记内容中查找 / 替换（编辑与分栏模式） | P1 |
 | 收藏功能 | 标记重要笔记为收藏 | P1 |
 | 标签功能 | 为笔记添加标签分类 | P1 |
 | 排序功能 | 按创建时间、更新时间、标题排序 | P2 |
@@ -26,7 +27,9 @@
 │              │                                                      │
 │  目录树：     │  标题：[ 我的笔记标题                               ] │
 │  ┌────────┐  │                                                      │
-│  │ 📁 全部  │  │  [ Markdown 编辑 ] [ 预览 ]                         │
+│  │ 📁 全部  │  │  🔍 [查找内容] [↑] [↓] 2/5 ☐区分大小写 替换为 [..] │
+│  │ 📁 收藏  │  │  [替换] [全部替换]  第 3 行                          │
+│  │ 📁 工作  │  │  [ Markdown 编辑 ] [ 预览 ] [ 分栏 ]                 │
 │  │ 📁 收藏  │  │  ┌──────────────────────────────────────────────┐ │
 │  │ 📁 工作  │  │  │                                              │ │
 │  │  ├─ 会议  │  │  │  # 标题                                       │ │
@@ -193,6 +196,7 @@ src/plugins/note_taker/
 | 9 | 实现标签功能 | 添加/删除标签 | ✅ |
 | 10 | 实现排序功能 | 按时间/标题排序 | ✅ |
 | 11 | 注册插件 | 在 plugins/mod.rs 中注册 | ✅ |
+| 12 | 编辑器内查找 | Ctrl+F 打开，当前笔记内容查找 / 替换（编辑与分栏） | ✅ |
 
 ---
 
@@ -221,6 +225,12 @@ pulldown-cmark = "0.13.4"  # Markdown 解析渲染
    - 解析与 UI 渲染分离，为后续主题、交互和缓存优化提供基础
 3. **标签管理**：标签存储为逗号分隔字符串，解析为 Vec 显示
 4. **延迟操作模式**：使用 UiAction 枚举避免 egui 渲染期间的借用冲突
+5. **编辑器内查找**：复用 `src/utils/find.rs`（`FindState` + `show_find_bar`）；
+   `Ctrl+F` 由 `find::handle_find_shortcut()` 统一判定归属，内容编辑器每次渲染记录实际 Id
+   供 `apply_pending_selection()` 写入选区（编辑/分栏处于不同父 Ui，Id 并不相同）；命中高亮使用
+   `TextEditOutput.galley` 与 `galley_pos` 自绘，跳转后 `scroll_to_current()` 滚到可见位置。
+   查找只覆盖**笔记内容**（标题、标签等单行输入框不参与）；预览模式没有可编辑文本，
+   进入预览时自动收起查找栏，在预览中按 Ctrl+F 会先切回编辑模式。
 
 ---
 
@@ -233,6 +243,7 @@ pulldown-cmark = "0.13.4"  # Markdown 解析渲染
 | `src/plugins/note_taker/models.rs` | 数据结构定义 |
 | `src/plugins/note_taker/store.rs` | 数据库 CRUD 操作 |
 | `src/plugins/note_taker/markdown.rs` | Markdown 解析模型和 egui 渲染 |
+| `src/utils/find.rs` | 通用文本查找 / 替换（查找栏、命中缓存、高亮、Ctrl+F 判定） |
 | `src/plugins/mod.rs` | 注册新插件 |
 
 ---
@@ -245,6 +256,7 @@ pulldown-cmark = "0.13.4"  # Markdown 解析渲染
 - [x] 笔记按目录筛选正确
 - [x] Markdown 预览渲染正确
 - [x] 搜索功能正常
+- [x] 编辑器内查找 / 替换正常（含预览模式自动切换与收起）
 - [x] 收藏功能正常
 - [x] 标签添加删除正常
 - [x] 排序功能正常
@@ -368,3 +380,45 @@ cargo build --release --target-dir target/codex-release-verify
 阶段 5 后续可选增强：图片缓存淘汰策略、导出时的图片资源打包，以及更完整的 Markdown 扩展语法支持。
 
 后续实施必须从本节最后一个已完成阶段继续，并在对应阶段完成后同步更新状态、实现文件、测试命令和下一阶段入口。
+
+---
+
+## 十二、编辑器内查找（2026-12-10）
+
+需求：为临时笔记增加与常用文件编辑器一致的查找 / 替换能力，只作用于当前笔记内容，
+不影响左侧「按标题和内容搜索笔记」的列表过滤。
+
+实现：
+
+1. 复用 `src/utils/find.rs`：`FindState` 保存查询、替换内容、大小写规则、命中缓存与当前命中；
+   `show_find_bar()` 渲染查找栏（计数、↑/↓、区分大小写、替换、全部替换、关闭）。
+2. `Ctrl+F` 由 `find::handle_find_shortcut()` 统一判定：上一帧内容编辑器有焦点、查找栏已打开、
+   或焦点不在任何输入框（且 app 本帧尚未聚焦全局搜索框）时接管；焦点在标题/标签/左侧列表搜索框时
+   留给 app 级插件搜索。
+3. 内容编辑器每次渲染记录当前实际 Id（`make_persistent_id` 的 salt 同为 `note_content_editor`，
+   但编辑/分栏位于不同 `ScrollArea` 下，实际 Id 不同），`find::apply_pending_selection()` 把命中
+   写入本次渲染的 `TextEditState` 选区；命中高亮直接用 `TextEditOutput.galley` / `galley_pos` 自绘，
+   `find::scroll_to_current()` 负责滚动到可见位置。
+4. 查找栏插入在标题栏与内容区之间，显示时同步压缩内容区高度；编辑与分栏模式共用同一份
+   查找状态，切换模式后命中缓存仍有效（文本未变时不重算），选区则写入当前模式实际渲染的编辑器 Id。
+5. 模式交互：进入**预览**模式时自动收起查找栏（无 `TextEdit` 可定位）；在预览中按 `Ctrl+F`
+   先切回**编辑**模式再打开查找栏。切换笔记、保存/删除等改变内容的操作会使旧命中失效。
+6. 替换直接修改 `form.content`，与手动编辑一致，仍需点击「保存」落库；不新增自动保存行为。
+
+测试（新增 4 项）：`search_and_replace_updates_note_content`（两处顺序替换 + 文本结果断言）、
+`preview_mode_closes_search`（预览自动收起）、`renders_search_bar_without_panic`
+（带查找栏渲染一帧，确认记录编辑器 Id 且不发生借用冲突/panic）、
+`ctrl_f_opens_search_from_preview_when_editor_had_focus`（上一帧焦点丢失且处于预览模式时，
+Ctrl+F 仍先切回编辑模式并打开查找栏）；原有 3 项 UI 测试保持通过（UI 共 7 项）。
+
+验证：
+
+```text
+cargo test                 # 338 通过 / 1 忽略（跳过 3 项 PBKDF2 性能用例：debug 构建下约 8s，与本次无关）
+cargo test plugins::note_taker   # 23 通过（含 Markdown 解析与预览测试）
+cargo build                # 无新增告警
+cargo build --release      # 构建成功
+```
+
+交互项（查找栏布局、替换后高亮位置）待界面人工验证；已知限制：查找范围为纯文本匹配，
+不支持正则与整词匹配，预览渲染结果不参与命中。
